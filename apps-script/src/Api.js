@@ -147,11 +147,16 @@ function apiUpdateAccount_(operator, p) {
  */
 function apiClaimNext_(operator, p) {
   const account = requireOwnedAccount_(operator, p.account_id, { requireActive: true });
-  return withLock_(() => {
+  return withLock_(() => claimNextCore_(operator, account, {}));
+}
+
+/** Claims the next target for an account. Caller holds the lock. */
+function claimNextCore_(operator, account, ctx) {
+  {
     const nowMs = now_().getTime();
     const iso = new Date(nowMs).toISOString();
     const ttl = getConfig_().claimTtlMinutes;
-    const table = new Table(SHEETS.TARGETS);
+    const table = tableFrom_(ctx, SHEETS.TARGETS);
     const rows = table.rows();
 
     // One active claim per operator: a repeated request returns the same target.
@@ -161,7 +166,7 @@ function apiClaimNext_(operator, p) {
     // Targets assigned to this account come first; then any target whose
     // assigned account can't use it (none, paused, removed, operator disabled).
     const assignable = {};
-    assignableAccounts_(new Table(SHEETS.ACCOUNTS), new Table(SHEETS.OPERATORS)).forEach((a) => { assignable[a.account_id] = true; });
+    assignableAccounts_(tableFrom_(ctx, SHEETS.ACCOUNTS), tableFrom_(ctx, SHEETS.OPERATORS)).forEach((a) => { assignable[a.account_id] = true; });
     const seen = {};
     let ownPick = null;
     let freePick = null;
@@ -191,7 +196,7 @@ function apiClaimNext_(operator, p) {
       updated_at: iso,
     });
     return { target: publicTarget_(next.row), reused: false, claimTtlMinutes: ttl };
-  });
+  }
 }
 
 /** Extends the operator's claim. If it lapsed but nobody took it, re-claims it. */
@@ -436,10 +441,12 @@ function apiListActivity_(operator, p) {
 function apiSync_(operator, p) {
   const statusUpdates = Array.isArray(p.statusUpdates) ? p.statusUpdates : [];
   const records = Array.isArray(p.records) ? p.records : [];
+  // Optional: claim the next target in the same request (after the results above).
+  const claimFor = p.claimNext && p.claimNext.account_id ? requireOwnedAccount_(operator, p.claimNext.account_id, { requireActive: true }) : null;
   if (statusUpdates.length > MAX_SYNC_BATCH || records.length > MAX_SYNC_BATCH) {
     throw new ApiError('BAD_REQUEST', `Send at most ${MAX_SYNC_BATCH} of each kind at a time.`);
   }
-  if (!statusUpdates.length && !records.length) return { statusResults: [], activity: null, state: getStateCore_(operator, {}) };
+  if (!statusUpdates.length && !records.length && !claimFor) return { statusResults: [], activity: null, claim: null, state: getStateCore_(operator, {}) };
   return withLock_(() => {
     const ctx = {};
     const statusResults = statusUpdates.map((u) => {
@@ -452,6 +459,7 @@ function apiSync_(operator, p) {
       }
     });
     const activity = records.length ? syncActivityCore_(operator, records, ctx) : null;
-    return { statusResults, activity, state: getStateCore_(operator, ctx) };
+    const claim = claimFor ? claimNextCore_(operator, claimFor, ctx) : null;
+    return { statusResults, activity, claim, state: getStateCore_(operator, ctx) };
   });
 }

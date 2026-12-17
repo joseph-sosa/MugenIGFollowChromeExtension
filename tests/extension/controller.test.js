@@ -300,3 +300,34 @@ describe('reliability', () => {
     assert.equal(r.data.history.server[0].activity_status, 'RECORDED');
   });
 });
+
+describe('one-click flow', () => {
+  test('Start with next loads the first profile in the same step', async () => {
+    const { c } = await ready();
+    const r = await c.handleMessage({ type: 'startSession', next: true });
+    assert.equal(r.view.session.state, 'ACTIVE');
+    assert.equal(r.view.currentTarget.username, 'alpha');
+  });
+
+  test('a result with next saves it and loads the next profile in one request', async () => {
+    const { h, c, net } = await ready();
+    await c.handleMessage({ type: 'startSession', next: true });
+    const before = net.calls.length;
+    const r = await c.handleMessage({ type: 'completeTarget', status: 'FOLLOWED', next: true });
+    assert.equal(r.view.currentTarget.username, 'bravo');
+    assert.deepEqual(net.calls.slice(before), ['sync'], 'one request for both');
+    assert.equal(h.rows('Targets')[0].status, 'FOLLOWED');
+    assert.equal(r.view.sync.pending, 0);
+    await c.whenIdle();
+    assert.equal((await c.handleMessage({ type: 'getView' })).view.sync.pending, 0);
+  });
+
+  test('an empty list shows as a state, not a banner', async () => {
+    const { c } = await ready({ targets: ['only_one'] });
+    await c.handleMessage({ type: 'startSession', next: true });
+    const r = await c.handleMessage({ type: 'completeTarget', status: 'SKIPPED', next: true });
+    assert.equal(r.view.currentTarget, null);
+    assert.equal(r.view.queueEmpty, true);
+    assert.equal(r.view.notice, null);
+  });
+});

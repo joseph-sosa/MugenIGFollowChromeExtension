@@ -484,3 +484,25 @@ describe('one-trip sync endpoint', () => {
     assert.ok(res.timing.readMs.InstagramAccounts >= 0);
   });
 });
+
+describe('sync + claim in one request', () => {
+  test('saves the result, then claims the next target for the account', () => {
+    const { h, alex, accA } = setup();
+    h.addTargets(['first_one', 'second_one']);
+    const t = alex('claimNext', { account_id: accA.account_id }).data.target;
+    const r = alex('sync', {
+      statusUpdates: [{ target_id: t.target_id, status: 'FOLLOWED', account_id: accA.account_id, activity_id: 'sc-000001' }],
+      claimNext: { account_id: accA.account_id },
+    }).data;
+    assert.equal(r.statusResults[0].ok, true);
+    assert.equal(r.claim.target.username, 'second_one');
+    assert.equal(r.state.currentClaim.username, 'second_one');
+    assert.equal(h.rows('Targets')[0].status, 'FOLLOWED');
+  });
+
+  test('claim alone works and reports an empty list', () => {
+    const { alex, accA } = setup();
+    const r = alex('sync', { claimNext: { account_id: accA.account_id } }).data;
+    assert.equal(r.claim.target, null);
+  });
+});

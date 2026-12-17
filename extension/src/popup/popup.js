@@ -49,7 +49,7 @@ function clearSlowBannerIfDone() {
   }
 }
 
-/** "Details" block for slow/failed updates, with a copy button for sharing. */
+/** "What happened" block for slow/failed updates, with a copy button. */
 function traceBlock(trace) {
   if (!trace) return null;
   const text = trace.join('\n');
@@ -72,76 +72,166 @@ function renderNotice() {
     h('button', { class: 'link small', onclick: n.close, 'aria-label': 'Dismiss' }, 'Dismiss'))));
 }
 
-// ------------------------------------------------------------------ today
+const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
 
-function accountPicker() {
+// ----------------------------------------------------------------- header
+
+/** The account switcher lives in the header, so it's always one click away. */
+function renderHeader() {
+  const slot = clear($('account-slot'));
+  $('operator').textContent = view.operator ? view.operator.operator_name : '';
+  if (!view.configured || !view.accounts.length) {
+    slot.append(h('strong', {}, 'Mugen IG Follow'));
+    return;
+  }
+  const locked = !!view.currentTarget;
   const sel = h('select', {
-    'aria-label': 'Instagram account',
-    disabled: busy || !!view.currentTarget,
+    class: 'account-select',
+    'aria-label': 'Instagram account you are using',
+    title: locked ? 'Finish or give back the current profile to switch accounts' : 'Switch Instagram account',
+    disabled: busy || locked,
     onchange: (e) => act('selectAccount', { accountId: e.target.value }),
   });
-  view.accounts.forEach((a) => sel.append(h('option', { value: a.account_id, selected: a.account_id === (view.selectedAccount && view.selectedAccount.account_id) }, `@${a.username}${a.status !== 'ACTIVE' ? ' (paused)' : ''}`)));
-  return sel;
+  view.accounts.forEach((a) => sel.append(h('option', { value: a.account_id, selected: a.account_id === (view.selectedAccount && view.selectedAccount.account_id) },
+    `@${a.username}${a.status !== 'ACTIVE' ? ' (paused)' : ''}`)));
+  slot.append(sel);
 }
 
-function progressCard() {
+// ------------------------------------------------------------------ today
+
+function goalReached() {
+  const acc = view.selectedAccount;
+  return !!acc && acc.today.follows >= view.dailyGoal;
+}
+
+function progressRow() {
   const acc = view.selectedAccount;
   const goal = view.dailyGoal;
-  const t = acc ? acc.today : { follows: 0, syncedFollows: 0, pendingFollows: 0 };
-  const pctDone = Math.min(100, (t.syncedFollows / goal) * 100);
-  const pctWait = Math.min(100 - pctDone, (t.pendingFollows / goal) * 100);
-  return h('div', { class: 'card stack' },
-    h('div', { class: 'row' },
-      h('div', { class: 'grow' }, h('span', { class: 'big' }, String(t.follows)), h('span', { class: 'muted' }, ` of ${goal} follows today`)),
-      acc ? h('span', { class: `pill ${acc.status}` }, acc.status) : null),
-    h('div', { class: 'progress', role: 'progressbar', 'aria-valuemin': 0, 'aria-valuemax': goal, 'aria-valuenow': t.follows },
-      h('div', { class: 'done', style: `width:${pctDone}%` }),
-      h('div', { class: 'waiting', style: `width:${pctWait}%` })),
-    h('div', { class: 'small muted' },
-      t.pendingFollows ? `${t.syncedFollows} saved · ${t.pendingFollows} waiting to save` : 'All of today\u2019s activity is up to date',
-      view.accounts.length > 1 ? ` · ${view.totals.follows} across all accounts` : ''),
-    acc && acc.today.targetsLeft !== null
-      ? h('div', { class: 'small muted' }, acc.today.targetsLeft === 1 ? '1 target left in this account\u2019s list' : `${acc.today.targetsLeft} targets left in this account\u2019s list`)
-      : null);
+  const t = acc ? acc.today : { follows: 0, syncedFollows: 0, pendingFollows: 0, targetsLeft: null };
+  const r = 22;
+  const c = 2 * Math.PI * r;
+  const done = Math.min(1, t.follows / goal);
+  const svgNs = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(svgNs, 'svg');
+  svg.setAttribute('width', '52');
+  svg.setAttribute('height', '52');
+  svg.setAttribute('aria-hidden', 'true');
+  const circle = (color, dash) => {
+    const el = document.createElementNS(svgNs, 'circle');
+    el.setAttribute('cx', '26'); el.setAttribute('cy', '26'); el.setAttribute('r', String(r));
+    el.setAttribute('fill', 'none'); el.setAttribute('stroke', color); el.setAttribute('stroke-width', '6');
+    el.setAttribute('stroke-linecap', 'round');
+    if (dash !== undefined) el.setAttribute('stroke-dasharray', `${dash} ${c}`);
+    return el;
+  };
+  svg.append(circle('#ebe8f5'));
+  if (done > 0) svg.append(circle(done >= 1 ? '#1f8a4c' : '#6d4aff', Math.max(0.01, done * c)));
+
+  const subParts = [];
+  if (t.targetsLeft !== null && t.targetsLeft !== undefined) subParts.push(`${plural(t.targetsLeft, 'profile', 'profiles')} left in your list`);
+  if (t.pendingFollows) subParts.push(`${t.pendingFollows} waiting to save`);
+  if (view.accounts.length > 1) subParts.push(`${view.totals.follows} on all accounts`);
+  return h('div', { class: 'progress-row', role: 'group', 'aria-label': `${t.follows} of ${goal} follows today` },
+    h('div', { class: 'ring' }, svg, h('div', { class: 'count' }, h('div', {}, String(t.follows), h('small', {}, `of ${goal}`)))),
+    h('div', { class: 'progress-text' },
+      h('div', { class: 'headline' }, done >= 1 ? 'Daily goal reached' : 'follows today'),
+      h('div', { class: 'sub' }, subParts.join(' \u00b7 ') || ' ')));
 }
 
-function sessionCard() {
+/** Start = start the session and load the first profile, in one click. */
+function startFlow() {
+  return act('startSession', { next: !goalReached() });
+}
+
+/** After a result, the next profile loads by itself (until the goal is reached). */
+function finish(status, notes) {
+  problemOpen = false;
+  const acc = view.selectedAccount;
+  const followsAfter = (acc ? acc.today.follows : 0) + (status === 'FOLLOWED' ? 1 : 0);
+  return act('completeTarget', { status, notes, next: followsAfter < view.dailyGoal });
+}
+
+function mainCard() {
   const s = view.session;
-  if (s.state === 'ACTIVE') {
-    return h('div', { class: 'row card' },
-      h('div', { class: 'grow' },
-        h('div', {}, h('span', { class: 'pill ACTIVE' }, 'Session active')),
-        h('div', { class: 'small muted' }, `Started ${timeAgo(s.startedAt, view.now)}`)),
-      h('button', { disabled: busy, onclick: () => act('pauseSession') }, 'Pause'));
+  const acc = view.selectedAccount;
+  const t = view.currentTarget;
+
+  if (acc && acc.status !== 'ACTIVE') {
+    return h('div', { class: 'hero-card' },
+      h('h2', { class: 'title' }, `@${acc.username} is paused`),
+      h('p', { class: 'muted' }, 'Resume it on the Accounts tab, or switch account at the top.'));
   }
-  return h('div', { class: 'row card' },
-    h('div', { class: 'grow muted' }, s.state === 'PAUSED' ? 'Session paused.' : 'Ready when you are.'),
-    h('button', { class: 'primary', disabled: busy, onclick: () => act('startSession') }, s.state === 'PAUSED' ? 'Resume session' : 'Start session'));
+
+  if (s.state !== 'ACTIVE') {
+    return h('div', { class: 'hero-card' },
+      h('h2', { class: 'title' }, s.state === 'PAUSED' ? 'Paused' : 'Ready when you are'),
+      h('p', { class: 'muted' }, 'You\u2019ll get one profile at a time. Follow it on Instagram, then tell us how it went.'),
+      h('button', { class: 'primary block', disabled: busy, onclick: startFlow }, s.state === 'PAUSED' ? 'Resume' : 'Start'));
+  }
+
+  const eyebrow = (left) => h('div', { class: 'eyebrow' }, h('span', {}, left),
+    h('button', { class: 'text', disabled: busy, onclick: () => act('pauseSession') }, 'Pause'));
+
+  if (!t) {
+    const reached = goalReached();
+    const empty = view.queueEmpty;
+    return h('div', { class: 'hero-card' },
+      eyebrow('Session on'),
+      h('h2', { class: 'title' }, reached ? 'Nice work \u2014 goal reached!' : empty ? 'Your list is empty' : 'Ready for the next one'),
+      h('p', { class: 'muted' }, reached
+        ? `That\u2019s ${view.dailyGoal} follows on @${acc.username} today. You can keep going or pause.`
+        : empty ? 'No profiles are waiting for this account right now. Check again later.' : 'Load the next profile when you\u2019re ready.'),
+      h('button', { class: reached || empty ? 'block' : 'primary block', disabled: busy, onclick: () => act('claimNext') }, 'Get next target'));
+  }
+
+  const mins = minutesUntil(t.claim_expires_at, view.now);
+  const hold = mins === null ? 'Held for you' : mins > 0 ? `Held for you \u00b7 ${mins} min` : 'Hold expired \u2014 you can still answer';
+  const notes = h('textarea', { rows: 2, placeholder: 'What went wrong? (optional)', maxlength: 500 });
+  return h('div', { class: 'hero-card' },
+    eyebrow(hold),
+    h('div', { class: 'handle' }, `@${t.username}`),
+    h('ol', { class: 'steps' },
+      h('li', {}, h('span', { class: 'n' }, '1'),
+        h('button', { class: 'block', onclick: () => chrome.tabs.create({ url: `https://www.instagram.com/${encodeURIComponent(t.username)}/` }) }, 'Open profile \u2197')),
+      h('li', {}, h('span', { class: 'n' }, '2'), h('span', {}, 'Follow them on Instagram')),
+      h('li', {}, h('span', { class: 'n' }, '3'),
+        h('button', { class: 'good block', disabled: busy, onclick: () => finish('FOLLOWED') }, 'I followed them'))),
+    h('div', { class: 'split' },
+      h('button', { disabled: busy, onclick: () => finish('SKIPPED') }, 'Skip'),
+      h('button', { disabled: busy, onclick: () => { problemOpen = !problemOpen; render(); } }, 'Problem\u2026')),
+    problemOpen ? h('div', { class: 'problem' }, notes,
+      h('button', { class: 'danger', disabled: busy, onclick: () => finish('ERROR', notes.value) }, 'Mark as problem')) : null,
+    h('div', { class: 'center' }, h('button', { class: 'text', disabled: busy, onclick: () => act('releaseTarget') }, 'Give this profile back')));
 }
 
-function targetCard() {
-  if (view.session.state !== 'ACTIVE') return null;
-  const t = view.currentTarget;
-  if (!t) {
-    return h('div', { class: 'card stack' },
-      h('div', { class: 'muted' }, 'No target in progress.'),
-      h('button', { class: 'primary', disabled: busy || !view.selectedAccount || view.selectedAccount.status !== 'ACTIVE', onclick: () => act('claimNext') }, 'Get next target'));
-  }
-  const mins = minutesUntil(t.claim_expires_at, view.now);
-  const holdText = mins === null ? '' : mins > 0 ? `Held for you for ${mins} more min` : 'Hold may have expired \u2014 you can still record the result';
-  const notes = h('textarea', { rows: 2, placeholder: 'What went wrong? (optional)', maxlength: 500 });
-  return h('div', { class: 'card stack' },
-    h('div', { class: 'small muted' }, `Current target for @${(view.accounts.find((a) => a.account_id === t.account_id) || {}).username || '?'}`),
-    h('div', { class: 'target-name' }, `@${t.username}`),
-    h('div', { class: 'small muted' }, holdText),
-    h('div', { class: 'actions' },
-      h('button', { class: 'wide', onclick: () => chrome.tabs.create({ url: `https://www.instagram.com/${encodeURIComponent(t.username)}/` }) }, 'Open profile in a new tab'),
-      h('button', { class: 'good wide', disabled: busy, onclick: () => act('completeTarget', { status: 'FOLLOWED' }) }, 'I followed them'),
-      h('button', { disabled: busy, onclick: () => act('completeTarget', { status: 'SKIPPED' }) }, 'Skip'),
-      h('button', { disabled: busy, onclick: () => { problemOpen = !problemOpen; render(); } }, 'Problem\u2026'),
-      h('button', { class: 'wide link small', disabled: busy, onclick: () => act('releaseTarget') }, 'Give this target back to the queue')),
-    problemOpen ? h('div', { class: 'stack' }, notes,
-      h('button', { class: 'danger', disabled: busy, onclick: () => { problemOpen = false; act('completeTarget', { status: 'ERROR', notes: notes.value }); } }, 'Mark as problem')) : null);
+function failedRows() {
+  if (!view.failed.length) return null;
+  return view.failed.map((f) => h('div', { class: 'warn-row' },
+    h('div', { class: 'grow' }, h('strong', {}, `Couldn\u2019t save ${f.label || 'a record'}`), h('div', {}, f.error ? f.error.message : '')),
+    h('button', { class: 'small', disabled: busy, onclick: () => act('retryFailed', { id: f.id }) }, 'Retry'),
+    h('button', { class: 'text', disabled: busy, onclick: () => act('dismissFailed', { id: f.id }) }, 'Dismiss')));
+}
+
+function feedRow(e, synced, { showAccount = false } = {}) {
+  const state = synced ? 'synced' : e.sync;
+  const stateLabel = { synced: 'Saved', pending: 'Waiting to save', failed: 'Couldn\u2019t save' }[state];
+  const what = `${TYPE_LABELS[e.activity_type] || e.activity_type}${e.target_username ? ` @${e.target_username}` : ''}`;
+  const meta = [STATUS_LABELS[e.activity_status] !== 'Confirmed' ? STATUS_LABELS[e.activity_status] : null, showAccount && e.account_username ? `as @${e.account_username}` : null, e.note || e.notes || null, e.error && state !== 'synced' ? e.error : null].filter(Boolean).join(' \u00b7 ');
+  return h('li', { title: stateLabel },
+    h('span', { class: `dot ${state === 'synced' ? '' : state}`, 'aria-label': stateLabel }),
+    h('div', { class: 'what' }, h('div', {}, what), meta ? h('div', { class: 'meta' }, meta) : null),
+    e.activity_status === 'RECORDED' ? h('span', { class: 'tag' }, 'Manual') : null,
+    h('span', { class: 'when' }, timeAgo(e.created_at, view.now)));
+}
+
+function recentList() {
+  const acc = view.selectedAccount;
+  if (!acc) return null;
+  return h('div', {},
+    h('div', { class: 'section-title' }, h('span', {}, `Recently followed on @${acc.username}`)),
+    view.recentFollows.length
+      ? h('ul', { class: 'feed' }, view.recentFollows.slice(0, 3).map((e) => feedRow(e, false)))
+      : h('div', { class: 'empty' }, 'Nothing yet today.'));
 }
 
 function manualForm() {
@@ -151,10 +241,9 @@ function manualForm() {
     h('option', { value: 'OTHER' }, 'Something else'));
   const user = h('input', { placeholder: 'Their username (optional)', maxlength: 60 });
   const notes = h('input', { placeholder: 'Note (optional)', maxlength: 500 });
-  const details = h('details', { open: manualOpen, ontoggle: (e) => { manualOpen = e.target.open; } },
-    h('summary', {}, 'Log activity manually'),
-    h('div', { class: 'stack', style: 'margin-top:8px' },
-      h('div', { class: 'small muted' }, `For something you did outside the target list. Logged for @${view.selectedAccount ? view.selectedAccount.username : '?'} and marked \u201clogged manually\u201d.`),
+  return h('details', { class: 'more', open: manualOpen, ontoggle: (e) => { manualOpen = e.target.open; } },
+    h('summary', {}, 'Log something you did outside the list'),
+    h('div', { class: 'stack' },
       type, user, notes,
       h('button', {
         disabled: busy || !view.selectedAccount,
@@ -163,85 +252,65 @@ function manualForm() {
           if (r && r.ok) { user.value = ''; notes.value = ''; }
         },
       }, 'Log it')));
-  return details;
-}
-
-function activityRow(e, synced, { showAccount = true } = {}) {
-  const state = synced ? 'synced' : e.sync;
-  const stateLabel = { synced: 'Saved', pending: 'Waiting to save', failed: 'Couldn\u2019t save' }[state];
-  return h('li', {},
-    h('div', { class: 'grow' },
-      h('div', {}, `${TYPE_LABELS[e.activity_type] || e.activity_type}${e.target_username ? ` @${e.target_username}` : ''}`),
-      h('div', { class: 'small muted' },
-        `${STATUS_LABELS[e.activity_status] || e.activity_status} · ${timeAgo(e.created_at, view.now)}${showAccount && e.account_username ? ` · as @${e.account_username}` : ''}`),
-      e.note ? h('div', { class: 'small muted' }, e.note) : null,
-      e.notes ? h('div', { class: 'small muted' }, e.notes) : null,
-      e.error && state !== 'synced' ? h('div', { class: 'small', style: 'color:var(--bad)' }, e.error) : null),
-    e.activity_status === 'RECORDED' ? h('span', { class: 'pill manual' }, 'Manual') : null,
-    h('span', { class: `pill ${state}` }, stateLabel));
-}
-
-function recentCard() {
-  const acc = view.selectedAccount;
-  if (!acc) return null;
-  return h('div', {}, h('h2', { style: 'text-transform:none;letter-spacing:0;font-size:13px' }, `Recently followed on @${acc.username}`),
-    view.recentFollows.length
-      ? h('ul', { class: 'list' }, view.recentFollows.slice(0, 5).map((e) => activityRow(e, false, { showAccount: false })))
-      : h('div', { class: 'small muted' }, 'No follows from this account yet.'));
-}
-
-function failedCard() {
-  if (!view.failed.length) return null;
-  return h('div', { class: 'card stack' },
-    h('h2', {}, 'Couldn\u2019t save to the sheet'),
-    h('ul', { class: 'list' }, view.failed.map((f) => h('li', {},
-      h('div', { class: 'grow' }, h('div', {}, f.label || f.id), h('div', { class: 'small muted' }, f.error ? f.error.message : '')),
-      h('button', { class: 'small', disabled: busy, onclick: () => act('retryFailed', { id: f.id }) }, 'Retry'),
-      h('button', { class: 'small', disabled: busy, onclick: () => act('dismissFailed', { id: f.id }) }, 'Dismiss')))));
 }
 
 function renderToday() {
   const el = clear($('tab-today'));
   if (!view.accounts.length) {
-    el.append(h('div', { class: 'card stack' },
-      h('div', {}, 'Add the Instagram accounts you work from to get started.'),
-      h('button', { class: 'primary', onclick: () => switchTab('accounts') }, 'Add an account')));
+    el.append(h('div', { class: 'hero-card' },
+      h('h2', { class: 'title' }, 'Add your first account'),
+      h('p', { class: 'muted' }, 'Add the Instagram accounts you work from. You log in to Instagram yourself \u2014 no passwords here.'),
+      h('button', { class: 'primary block', onclick: () => switchTab('accounts') }, 'Add an account')));
     return;
   }
-  el.append(...[accountPicker(), progressCard(), sessionCard(), targetCard(), failedCard(), manualForm(), recentCard()].filter(Boolean));
+  el.append(...[progressRow(), mainCard(), ...(failedRows() || []), recentList(), manualForm()].filter(Boolean));
 }
 
 // --------------------------------------------------------------- accounts
 
 function renderAccounts() {
   const el = clear($('tab-accounts'));
-  const input = h('input', { placeholder: 'Instagram username, e.g. mugen.houston', maxlength: 80, 'aria-label': 'Instagram username' });
+  const input = h('input', { placeholder: 'Add an Instagram username', maxlength: 80, 'aria-label': 'Instagram username' });
   const add = async () => {
     const r = await act('addAccount', { username: input.value });
     if (r && r.ok) input.value = '';
   };
   input.addEventListener('keydown', (e) => { if (e.key === 'Enter') add(); });
-  el.append(
-    h('div', { class: 'small muted' }, 'Log in to Instagram yourself as usual. The extension never asks for or stores Instagram passwords.'),
-    h('div', { class: 'row' }, h('div', { class: 'grow' }, input), h('button', { class: 'primary', disabled: busy, onclick: add }, 'Add')));
+  el.append(h('div', { class: 'add-row' }, h('div', { class: 'grow' }, input), h('button', { class: 'primary', disabled: busy, onclick: add }, 'Add')));
   if (!view.accounts.length) {
-    el.append(h('div', { class: 'muted' }, 'No accounts yet.'));
+    el.append(h('div', { class: 'empty' }, 'No accounts yet. You log in to Instagram yourself \u2014 the extension never asks for passwords.'));
     return;
   }
-  el.append(h('ul', { class: 'list' }, view.accounts.map((a) => {
+  el.append(h('div', { class: 'section-title' }, h('span', {}, 'Tap an account to work from it')));
+  el.append(h('ul', { class: 'account-list' }, view.accounts.map((a) => {
     const selected = view.selectedAccount && view.selectedAccount.account_id === a.account_id;
-    return h('li', {},
-      h('div', { class: 'grow' },
-        h('div', {}, h('strong', {}, `@${a.username}`), selected ? h('span', { class: 'small muted' }, ' \u2014 selected') : null),
-        h('div', { class: 'small muted' }, `${a.today.follows} / ${view.dailyGoal} follows today${a.today.pending ? ` (${a.today.pending} waiting to save)` : ''}`)),
-      h('span', { class: `pill ${a.status}` }, a.status),
-      selected ? null : h('button', { class: 'small', disabled: busy || !!view.currentTarget, onclick: () => act('selectAccount', { accountId: a.account_id }) }, 'Use'),
-      h('button', { class: 'small', disabled: busy, onclick: () => act('setAccountStatus', { accountId: a.account_id, status: a.status === 'ACTIVE' ? 'PAUSED' : 'ACTIVE' }) }, a.status === 'ACTIVE' ? 'Pause' : 'Resume'),
-      h('button', {
-        class: 'small danger',
-        disabled: busy,
-        onclick: () => { if (confirm(`Remove @${a.username} from your list? Its history stays in the sheet.`)) act('setAccountStatus', { accountId: a.account_id, status: 'REMOVED' }); },
-      }, 'Remove'));
+    const canSelect = !selected && !busy && !view.currentTarget;
+    const pct = Math.min(100, (a.today.follows / view.dailyGoal) * 100);
+    const left = a.today.targetsLeft;
+    const stop = (fn) => (e) => { e.stopPropagation(); fn(); };
+    return h('li', {
+      class: `account${selected ? ' selected' : ''}`,
+      role: selected ? undefined : 'button',
+      tabindex: selected ? undefined : '0',
+      'aria-current': selected ? 'true' : undefined,
+      title: selected ? 'You are using this account' : view.currentTarget ? 'Finish or give back the current profile first' : 'Use this account',
+      onclick: () => { if (canSelect) act('selectAccount', { accountId: a.account_id }); },
+      onkeydown: (e) => { if ((e.key === 'Enter' || e.key === ' ') && canSelect) { e.preventDefault(); act('selectAccount', { accountId: a.account_id }); } },
+    },
+      h('div', { class: 'row1' },
+        h('span', { class: 'name' }, `@${a.username}`),
+        a.status !== 'ACTIVE' ? h('span', { class: 'paused' }, 'Paused') : null,
+        selected ? h('span', { class: 'check' }, '\u2713 In use') : null),
+      h('div', { class: 'bar' }, h('div', { style: `width:${pct}%` })),
+      h('div', { class: 'row2' },
+        h('span', {}, `${a.today.follows} / ${view.dailyGoal} today${left !== null && left !== undefined ? ` \u00b7 ${left} left` : ''}`),
+        h('span', { class: 'acts' },
+          h('button', { class: 'text', disabled: busy, onclick: stop(() => act('setAccountStatus', { accountId: a.account_id, status: a.status === 'ACTIVE' ? 'PAUSED' : 'ACTIVE' })) }, a.status === 'ACTIVE' ? 'Pause' : 'Resume'),
+          h('button', {
+            class: 'text',
+            disabled: busy,
+            onclick: stop(() => { if (confirm(`Remove @${a.username} from your list? Its history stays in the sheet.`)) act('setAccountStatus', { accountId: a.account_id, status: 'REMOVED' }); }),
+          }, 'Remove'))));
   })));
 }
 
@@ -261,22 +330,41 @@ async function loadHistory() {
   render();
 }
 
+function dayLabel(iso) {
+  const d = new Date(iso);
+  const today = new Date(view.now);
+  const yest = new Date(view.now - 86400000);
+  if (d.toDateString() === today.toDateString()) return 'Today';
+  if (d.toDateString() === yest.toDateString()) return 'Yesterday';
+  return d.toLocaleDateString(undefined, { weekday: 'long', month: 'short', day: 'numeric' });
+}
+
 function renderHistory() {
   const el = clear($('tab-history'));
   const sel = h('select', { 'aria-label': 'Account', onchange: (e) => { historyAccount = e.target.value; loadHistory(); } },
     h('option', { value: '' }, 'All my accounts'),
     view.accounts.map((a) => h('option', { value: a.account_id, selected: a.account_id === historyAccount }, `@${a.username}`)));
-  el.append(h('div', { class: 'row' }, h('div', { class: 'grow' }, sel), h('button', { class: 'small', disabled: historyLoading, onclick: loadHistory }, 'Refresh')));
-  if (historyLoading) { el.append(h('div', { class: 'muted' }, 'Loading\u2026')); return; }
-  if (!historyData) { el.append(h('div', { class: 'muted' }, 'Open this tab to load your history from the sheet.')); return; }
+  el.append(h('div', { class: 'filter-row' }, h('div', { class: 'grow' }, sel), h('button', { class: 'small', disabled: historyLoading, onclick: loadHistory }, 'Refresh')));
+  if (historyLoading) { el.append(h('div', { class: 'empty' }, 'Loading\u2026')); return; }
+  if (!historyData) { el.append(h('div', { class: 'empty' }, 'Loading your history\u2026')); return; }
   const names = Object.fromEntries(view.accounts.map((a) => [a.account_id, a.username]));
-  if (historyData.local.length) {
-    el.append(h('h2', {}, 'Waiting to save'), h('ul', { class: 'list' }, historyData.local.map((e) => activityRow(e, false))));
-  }
-  if (historyData.error) el.append(h('div', { class: 'banner error' }, h('div', { class: 'grow', text: `Could not load history from the sheet: ${historyData.error}` })));
-  el.append(h('h2', {}, 'Saved in the sheet'));
-  if (!historyData.server.length) el.append(h('div', { class: 'muted' }, 'Nothing yet.'));
-  else el.append(h('ul', { class: 'list' }, historyData.server.map((e) => activityRow({ ...e, account_username: names[e.account_id] }, true))));
+  if (historyData.error) el.append(h('div', { class: 'banner error' }, h('div', { class: 'grow', text: `Couldn\u2019t load history from the sheet: ${historyData.error}` })));
+  const rows = [
+    ...historyData.local.map((e) => ({ e, synced: false })),
+    ...historyData.server.map((e) => ({ e: { ...e, account_username: names[e.account_id] }, synced: true })),
+  ].sort((a, b) => Date.parse(b.e.created_at) - Date.parse(a.e.created_at));
+  if (!rows.length) { el.append(h('div', { class: 'empty' }, 'Nothing here yet.')); return; }
+  let current = null;
+  let list = null;
+  rows.forEach(({ e, synced }) => {
+    const label = dayLabel(e.created_at);
+    if (label !== current) {
+      current = label;
+      list = h('ul', { class: 'feed' });
+      el.append(h('div', { class: 'day' }, label), list);
+    }
+    list.append(feedRow(e, synced, { showAccount: !historyAccount }));
+  });
 }
 
 // ------------------------------------------------------------------- sync
@@ -284,15 +372,14 @@ function renderHistory() {
 function renderSync() {
   const s = view.sync;
   const el = clear($('sync'));
-  let status;
-  if (s.held) status = h('div', { style: 'color:var(--bad)' }, `Updates stopped: ${s.held.message}`);
-  else if (s.lastError && s.pending) status = h('div', { style: 'color:var(--warn)' }, `Couldn\u2019t update \u2014 will retry automatically. (${s.lastError.message})`);
-  else if (justUpdated) status = h('div', { style: 'color:var(--ok)' }, 'Everything is up to date');
-  else status = h('div', { class: 'muted' }, `Last updated ${timeAgo(s.lastSyncAt, view.now)}`);
-  el.append(h('div', { class: 'row' },
-    h('div', { class: 'grow' }, status,
-      h('div', { class: 'muted' }, s.pending ? `${s.pending} record(s) waiting to save` : 'Everything is up to date', s.failed ? ` · ${s.failed} couldn\u2019t save` : '')),
-    h('button', { class: 'small', disabled: busy, onclick: updateNow }, updating ? 'Updating\u2026' : 'Update now')));
+  el.classList.toggle('hidden', !view.configured);
+  let state;
+  if (s.held) state = h('div', { class: 'state bad' }, h('span', { class: 'dot failed' }), `Updates stopped: ${s.held.message}`);
+  else if (s.lastError && s.pending) state = h('div', { class: 'state warn' }, h('span', { class: 'dot pending' }), `${plural(s.pending, 'record', 'records')} waiting \u2014 retrying automatically`);
+  else if (s.pending) state = h('div', { class: 'state' }, h('span', { class: 'dot pending' }), `${plural(s.pending, 'record', 'records')} waiting to save`);
+  else state = h('div', { class: 'state' }, h('span', { class: 'dot' }), justUpdated ? 'Everything is up to date' : `Up to date \u00b7 ${timeAgo(s.lastSyncAt, view.now)}`);
+  el.append(h('div', { class: 'grow' }, state, s.failed ? h('div', { class: 'state bad' }, `${s.failed} couldn\u2019t save`) : null),
+    h('button', { class: 'small', disabled: busy, onclick: updateNow }, updating ? 'Updating\u2026' : 'Update now'));
 }
 
 let updating = false;
@@ -326,16 +413,17 @@ function render() {
   if (!view) return;
   clearSlowBannerIfDone();
   renderNotice();
-  $('operator').textContent = view.operator ? `Operator: ${view.operator.operator_name}` : 'Not connected';
+  renderHeader();
   $('setup').classList.toggle('hidden', view.configured);
   $('app').classList.toggle('hidden', !view.configured);
+  $('tabs').classList.toggle('hidden', !view.configured);
+  renderSync();
   if (!view.configured) return;
   document.querySelectorAll('.tabs button').forEach((b) => b.setAttribute('aria-selected', String(b.dataset.tab === activeTab)));
   ['today', 'accounts', 'history'].forEach((t) => $(`tab-${t}`).classList.toggle('hidden', t !== activeTab));
   if (activeTab === 'today') renderToday();
   if (activeTab === 'accounts') renderAccounts();
   if (activeTab === 'history') renderHistory();
-  renderSync();
 }
 
 document.querySelectorAll('.tabs button').forEach((b) => b.addEventListener('click', () => switchTab(b.dataset.tab)));

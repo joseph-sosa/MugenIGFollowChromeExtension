@@ -8,36 +8,36 @@
 </head>
 <body>
   <header class="top">
-    <div class="grow">
-      <h1>Mugen IG Follow</h1>
-      <div id="operator" class="small muted">Not connected</div>
-    </div>
-    <button id="open-settings" class="small" title="Settings">Settings</button>
+    <div id="account-slot" class="grow"></div>
+    <span id="operator" class="who"></span>
+    <button id="open-settings" class="icon" title="Settings" aria-label="Settings">
+      <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path fill="currentColor" d="M19.4 13a7.6 7.6 0 0 0 0-2l2-1.6-2-3.4-2.4 1a7.5 7.5 0 0 0-1.7-1L15 3.5h-4l-.4 2.5a7.5 7.5 0 0 0-1.7 1l-2.4-1-2 3.4L6.6 11a7.6 7.6 0 0 0 0 2l-2 1.6 2 3.4 2.4-1a7.5 7.5 0 0 0 1.7 1l.4 2.5h4l.4-2.5a7.5 7.5 0 0 0 1.7-1l2.4 1 2-3.4zM13 15.5a3.5 3.5 0 1 1 0-7 3.5 3.5 0 0 1 0 7z" transform="translate(-1 0)"/></svg>
+    </button>
   </header>
+
+  <nav class="tabs" role="tablist" id="tabs">
+    <button role="tab" data-tab="today" aria-selected="true">Today</button>
+    <button role="tab" data-tab="accounts" aria-selected="false">Accounts</button>
+    <button role="tab" data-tab="history" aria-selected="false">History</button>
+  </nav>
 
   <div id="notice" class="hidden"></div>
 
   <section id="setup" class="hidden pad">
-    <div class="card stack">
-      <h3>Finish setup</h3>
+    <div class="hero-card">
+      <h2 class="title">Let's get you connected</h2>
       <p class="muted">Enter the Web App URL, operator ID and access key from the project owner.</p>
-      <button id="setup-go" class="primary">Open settings</button>
+      <button id="setup-go" class="primary block">Open settings</button>
     </div>
   </section>
 
   <main id="app" class="hidden">
-    <nav class="tabs" role="tablist">
-      <button role="tab" data-tab="today" aria-selected="true">Today</button>
-      <button role="tab" data-tab="accounts" aria-selected="false">Accounts</button>
-      <button role="tab" data-tab="history" aria-selected="false">History</button>
-    </nav>
-
-    <section id="tab-today" class="pad stack"></section>
-    <section id="tab-accounts" class="pad stack hidden"></section>
-    <section id="tab-history" class="pad stack hidden"></section>
-
-    <footer id="sync" class="sync"></footer>
+    <section id="tab-today" class="pad"></section>
+    <section id="tab-accounts" class="pad hidden"></section>
+    <section id="tab-history" class="pad hidden"></section>
   </main>
+
+  <footer id="sync" class="sync hidden"></footer>
 
   <script type="module" src="popup.js"></script>
 </body>

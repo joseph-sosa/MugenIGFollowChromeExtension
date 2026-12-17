@@ -164,6 +164,7 @@ export function createController({
       totals: total,
       session: s.session,
       currentTarget: s.currentTarget,
+      queueEmpty: !!s.queueEmptyAt && !s.currentTarget,
       claimTtlMinutes: s.claimTtlMinutes,
       sync: {
         lastSyncAt: s.sync.lastSyncAt,
@@ -229,7 +230,7 @@ export function createController({
    * gets fresh state back. Records stay in the outbox until acknowledged; the
    * server ignores activity ids it has already seen, so retrying is safe.
    */
-  async function runSync({ force = false, timeoutMs = DEFAULTS.backgroundTimeoutMs } = {}) {
+  async function runSync({ force = false, timeoutMs = DEFAULTS.backgroundTimeoutMs, claimAccountId = null } = {}) {
     const s = await store.getAll();
     if (!isConfigured(s.config)) return { s, skipped: 'not_configured' };
     if (s.sync.held && !force) return { s, skipped: 'held' };
@@ -269,6 +270,7 @@ export function createController({
       data = await api(s.config, 'sync', {
         statusUpdates: statusItems.map((i) => i.payload),
         records: activityItems.map((i) => i.payload),
+        ...(claimAccountId ? { claimNext: { account_id: claimAccountId } } : {}),
       }, { timeoutMs, onMeta: (m) => { meta = m; } });
     } catch (raw) {
       const err = raw.code === 'BAD_REQUEST' && /unknown action/i.test(raw.message)
@@ -310,9 +312,20 @@ export function createController({
     }
 
     const iso = new Date(now()).toISOString();
+    const claimPatch = {};
+    if (claimAccountId && data.claim) {
+      if (data.claim.target) {
+        claimPatch.currentTarget = { ...data.claim.target, account_id: claimAccountId, lastHeartbeatAt: iso };
+        claimPatch.queueEmptyAt = null;
+      } else {
+        claimPatch.queueEmptyAt = iso;
+      }
+      if (data.claim.claimTtlMinutes) claimPatch.claimTtlMinutes = data.claim.claimTtlMinutes;
+    }
     await commit(s, {
       outbox, failed, localLog: log,
       ...(data.state ? statePatch(s, data.state) : {}),
+      ...claimPatch,
       sync: { ...s.sync, lastAttemptAt: iso, lastSyncAt: iso, lastError: null, held: null, lastTiming: timingRecord(meta) || s.sync.lastTiming || null },
     });
     await scheduleRetry(s);
@@ -496,14 +509,17 @@ export function createController({
       return commit(s, { accounts, selectedAccountId });
     },
 
-    async startSession() {
+    /** next: also load the first profile, so Start is a single click. */
+    async startSession({ next } = {}) {
       const s = await store.getAll();
       requireConfigured(s);
       const acc = selectedAccount(s);
       if (!acc) throw new UserError('NO_ACCOUNT', 'Add or select an Instagram account first.');
       if (acc.status !== 'ACTIVE') throw new UserError('ACCOUNT_INACTIVE', `@${acc.username} is paused. Set it to active first.`);
       const iso = new Date(now()).toISOString();
-      return commit(s, { session: { state: 'ACTIVE', startedAt: s.session.state === 'ACTIVE' ? s.session.startedAt : iso, pausedAt: null } });
+      await commit(s, { session: { state: 'ACTIVE', startedAt: s.session.state === 'ACTIVE' ? s.session.startedAt : iso, pausedAt: null } });
+      if (next && !s.currentTarget) return actions.claimNext();
+      return s;
     },
 
     async pauseSession() {
@@ -530,16 +546,23 @@ export function createController({
       const acc = selectedAccount(s);
       if (!acc) throw new UserError('NO_ACCOUNT', 'Select an Instagram account first.');
       const r = await api(s.config, 'claimNext', { account_id: acc.account_id });
-      if (!r.target) return commit(s, { notice: { kind: 'info', text: 'No targets are waiting right now. Check back later.' }, claimTtlMinutes: r.claimTtlMinutes || s.claimTtlMinutes });
+      // The Today card shows the empty-list state itself, so no banner here.
+      if (!r.target) return commit(s, { queueEmptyAt: new Date(now()).toISOString(), claimTtlMinutes: r.claimTtlMinutes || s.claimTtlMinutes });
       return commit(s, {
         currentTarget: { ...r.target, account_id: acc.account_id, lastHeartbeatAt: new Date(now()).toISOString() },
+        queueEmptyAt: null,
         claimTtlMinutes: r.claimTtlMinutes || s.claimTtlMinutes,
         notice: null,
       });
     },
 
     /** Operator reports what they did with the current target. */
-    async completeTarget({ status, notes }) {
+    /**
+     * next: in the same request that sends this result, claim the next
+     * profile, so the operator sees the next name after one round trip. The
+     * result is saved locally first either way.
+     */
+    async completeTarget({ status, notes, next }) {
       const s = await store.getAll();
       requireConfigured(s);
       if (!FINAL_STATUSES.includes(status)) throw new UserError('BAD_REQUEST', 'Unknown result.');
@@ -571,8 +594,17 @@ export function createController({
           created_at: iso,
         })),
       });
+      if (next && s.session.state === 'ACTIVE') {
+        // One request: send the result and claim the next profile together.
+        try {
+          await runSync({ force: true, claimAccountId: target.account_id });
+        } catch (err) {
+          await commit(await store.getAll(), { notice: { kind: 'warning', text: `Saved on this computer. Couldn\u2019t load the next profile: ${err.message}` } });
+        }
+        return store.getAll();
+      }
       kickSync();
-      return s;
+      return store.getAll();
     },
 
     async releaseTarget() {

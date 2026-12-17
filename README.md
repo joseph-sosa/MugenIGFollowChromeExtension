@@ -168,16 +168,15 @@ In the Settings page (or popup → **Settings**): paste the Web App URL, Operato
 
 ## Daily use
 
-1. **Accounts** tab: add the Instagram accounts you work from (username only).
-2. **Today** tab: pick the account you're currently logged in to on Instagram.
-3. Press **Start session**. (Operators open the extension in a browser that's already on their VPN, so there's no VPN step.)
-4. **Get next target** → **Open profile in a new tab** → do the work on Instagram yourself → press **I followed them**, **Skip**, or **Problem…**. The target is held for you (15 min by default, kept alive automatically while the session is active). **Give this target back** if you won't get to it.
-5. Did something outside the list? **Log activity manually** — it's marked *Logged manually* everywhere.
-6. **Pause** when you step away — your current target goes back to the queue for the other operator.
+1. **Accounts** tab: add the Instagram accounts you work from (username only). Tap an account to work from it, or switch at any time with the **@account** menu at the top.
+2. **Today** tab: press **Start**. The first profile loads right away.
+3. Follow the three steps on the card: **Open profile ↗**, follow them on Instagram yourself, then press **I followed them** (or **Skip** / **Problem…**). The next profile loads by itself, until you reach your daily goal. **Give this profile back** returns it to the queue.
+4. **Pause** (top right of the card) when you step away: your current profile goes back to the queue for the other operator.
+5. Did something outside the list? **+ Log something you did outside the list** at the bottom; it's marked *Manual*.
 
-The bottom of the Today tab shows **Recently followed on @account** for the account you're on — switch accounts and you'll only see that account's follows.
+The ring at the top shows today's follows against your goal and how many profiles are left in this account's list. Below the card, **Recently followed on @account** shows only the account you're on.
 
-Work is saved locally first and then saved to the sheet. If you're offline it shows **Waiting to save** and retries on its own (or press **Update now**); nothing is lost if Chrome closes. The toolbar badge shows how many records are waiting, or **!** if something needs attention.
+Work is saved on your computer first and then saved to the sheet. The footer shows **Up to date** (green), or how many records are waiting (amber) — they retry on their own, or press **Update now**. Nothing is lost if Chrome closes. The toolbar badge shows how many records are waiting, or **!** if something needs attention.
 
 ## Development and tests
 
