@@ -32,5 +32,8 @@ Setup formats all columns as plain text so Sheets doesn't convert ids or dates. 
 ### 10. CSV import runs inside the sheet, not the extension
 Usernames are imported from the spreadsheet menu (an Apps Script dialog), because the people adding names are working in the sheet and the extension's API deliberately can't create rows for other operators. Parsing happens server-side so one tested code path handles every file. Imports into InstagramAccounts require choosing an operator, because every account row must belong to one.
 
-### 11. Out of scope (v2.1)
+### 11. No VPN step; plain-language save status
+Operators open the extension in a browser that is already on a VPN, so the VPN reminder and checkbox were removed and Start session is one click. The UI says "saved", "waiting to save" and "Update now" instead of "sync". The Today tab's recent list is per account ("Recently followed on @account") and shows follows only, so one account's activity never appears under another.
+
+### 12. Out of scope (v2.1)
 The discount follow-up feature, any automated following/messaging, randomized timing, and anything aimed at Instagram's anti-abuse systems.

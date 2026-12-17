@@ -21,12 +21,13 @@ Use two Chrome profiles (Operator A and B) with the extension loaded unpacked an
 | 4 | A claims, then **Pause** | Target back to `PENDING` in the sheet immediately. |
 | 5 | **Service worker suspension:** `chrome://extensions` → Mugen IG Follow → *service worker* link → in DevTools *Application → Service workers* click **Stop**. Then open the popup. | Popup works; session and current target unchanged; worker restarts. |
 | 6 | **Browser restart** with an active target and a record waiting to sync | After reopening: session still active, same target, record syncs within a minute. |
-| 7 | **Offline:** DevTools on the service worker → *Network* → Offline. Mark a target followed and log a manual record. | Both show *Waiting to sync*; badge shows 2; "Not synced — will retry automatically". Go online → **Sync now** → *Synced*; exactly one ActivityLog row each. |
-| 8 | Owner runs **Disable operator** on A | A's popup: "Sync stopped: …disabled…" and badge `!`; unsynced records kept. Re-enable + enter new key → they sync. |
+| 7 | **Offline:** DevTools on the service worker → *Network* → Offline. Mark a target followed and log a manual record. | Both show *Waiting to save*; badge shows 2; "Couldn't update — will retry automatically". Go online → **Update now** → *Saved*; exactly one ActivityLog row each. |
+| 8 | Owner runs **Disable operator** on A | A's popup: "Updates stopped: …disabled…" and badge `!`; unsynced records kept. Re-enable + enter new key → they sync. |
 | 9 | Owner removes A's spreadsheet sharing | A's extension keeps working (API access is separate). |
 | 10 | Add `@Some.User` and `https://instagram.com/some.user` | Second shows "already in your list". |
 | 11 | Put `=1+1` in a manual note | Stored as `'=1+1` (text, not a formula). |
-| 12 | Menu → **Import usernames from CSV…** with a file whose first row is `login` | `login` is not imported; preview counts match the file; importing again adds 0. Imported accounts appear in that operator's extension after **Sync now**. |
+| 12 | Menu → **Import usernames from CSV…** with a file whose first row is `login` | `login` is not imported; preview counts match the file; importing again adds 0. Imported accounts appear in that operator's extension after **Update now**. |
+| 12b | Follow a target on account 1, switch to account 2 | "Recently followed on @account2" doesn't list account 1's follow; switching back shows it again. |
 | 13 | Check `chrome://extensions` → Details → Permissions | Only "Read and change your data on script.google.com and script.googleusercontent.com"; no access to Instagram. |
 
 ## Updating the Apps Script after code changes

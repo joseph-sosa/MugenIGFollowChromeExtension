@@ -86,4 +86,4 @@ completeTarget / recordManual
 
 ## Daily progress
 
-`getState` returns today's counts per account from `ActivityLog` (follows = `FOLLOW` that isn't `ATTEMPTED`). The popup adds records still waiting in the outbox and shows them separately ("3 synced · 1 waiting to sync"). The daily goal is a per-profile setting.
+`getState` returns today's counts per account from `ActivityLog` (follows = `FOLLOW` that isn't `ATTEMPTED`). The popup adds records still waiting in the outbox and shows them separately ("3 saved · 1 waiting to save"). The "Recently followed on @account" list comes from this profile's local log, filtered to the selected account's follows. The daily goal is a per-profile setting.

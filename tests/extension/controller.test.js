@@ -60,16 +60,42 @@ describe('settings', () => {
 });
 
 describe('target workflow', () => {
-  test('session requires the VPN reminder to be confirmed', async () => {
+  test('a session starts with one click (no VPN confirmation) and is required to claim', async () => {
     const { c } = await ready();
-    assert.equal((await c.handleMessage({ type: 'startSession', vpnConfirmed: false })).error.code, 'VPN_UNCONFIRMED');
     assert.equal((await c.handleMessage({ type: 'claimNext' })).error.code, 'NO_SESSION');
-    assert.equal((await c.handleMessage({ type: 'startSession', vpnConfirmed: true })).view.session.state, 'ACTIVE');
+    assert.equal((await c.handleMessage({ type: 'startSession' })).view.session.state, 'ACTIVE');
+  });
+
+  test('"Recently followed" shows only the selected account\u2019s follows', async () => {
+    const { c } = await ready();
+    const view = (await c.handleMessage({ type: 'addAccount', username: 'second.acct' })).view;
+    const first = view.accounts.find((a) => a.username === 'mugen.alex').account_id;
+    const second = view.accounts.find((a) => a.username === 'second.acct').account_id;
+
+    await c.handleMessage({ type: 'selectAccount', accountId: first });
+    await c.handleMessage({ type: 'startSession' });
+    await c.handleMessage({ type: 'claimNext' });
+    await c.handleMessage({ type: 'completeTarget', status: 'FOLLOWED' }); // alpha, on account 1
+    await c.handleMessage({ type: 'claimNext' });
+    await c.handleMessage({ type: 'completeTarget', status: 'SKIPPED' }); // bravo skipped: not a follow
+    await c.handleMessage({ type: 'recordManual', activityType: 'FOLLOW', targetUsername: 'walk_in' });
+
+    let r = await c.handleMessage({ type: 'getView' });
+    assert.deepEqual(r.view.recentFollows.map((e) => e.target_username), ['walk_in', 'alpha']);
+
+    r = await c.handleMessage({ type: 'selectAccount', accountId: second });
+    assert.deepEqual(r.view.recentFollows, [], 'account 2 must not see account 1\u2019s follows');
+    await c.handleMessage({ type: 'claimNext' });
+    r = await c.handleMessage({ type: 'completeTarget', status: 'FOLLOWED' }); // charlie, on account 2
+    assert.deepEqual(r.view.recentFollows.map((e) => e.target_username), ['charlie']);
+
+    r = await c.handleMessage({ type: 'selectAccount', accountId: first });
+    assert.deepEqual(r.view.recentFollows.map((e) => e.target_username), ['walk_in', 'alpha']);
   });
 
   test('claim -> followed updates the sheet and today\u2019s progress', async () => {
     const { h, c, alarms } = await ready();
-    await c.handleMessage({ type: 'startSession', vpnConfirmed: true });
+    await c.handleMessage({ type: 'startSession' });
     let r = await c.handleMessage({ type: 'claimNext' });
     assert.equal(r.view.currentTarget.username, 'alpha');
     assert.ok(alarms.map.has(ALARMS.HEARTBEAT), 'heartbeat runs while a target is held');
@@ -78,7 +104,7 @@ describe('target workflow', () => {
     assert.equal(r.view.currentTarget, null);
     assert.equal(r.view.sync.pending, 0);
     assert.equal(r.view.selectedAccount.today.follows, 1);
-    assert.equal(r.view.recent[0].sync, 'synced');
+    assert.equal(r.view.recentFollows[0].sync, 'synced');
     assert.equal(h.rows('Targets')[0].status, 'FOLLOWED');
     assert.equal(h.rows('ActivityLog').length, 1);
     assert.ok(!alarms.map.has(ALARMS.HEARTBEAT));
@@ -86,7 +112,7 @@ describe('target workflow', () => {
 
   test('double-clicking "Get next target" claims only one target', async () => {
     const { h, c } = await ready();
-    await c.handleMessage({ type: 'startSession', vpnConfirmed: true });
+    await c.handleMessage({ type: 'startSession' });
     const [a, b] = await Promise.all([c.handleMessage({ type: 'claimNext' }), c.handleMessage({ type: 'claimNext' })]);
     assert.equal(a.view.currentTarget.target_id, b.view.currentTarget.target_id);
     assert.equal(h.rows('Targets').filter((t) => t.status === 'CLAIMED').length, 1);
@@ -98,15 +124,15 @@ describe('target workflow', () => {
     const { controller: c2 } = makeController({ area: fakeStorageArea(), callApi: one.callApi, clock: one.h.clock });
     await c2.handleMessage({ type: 'saveSettings', settings: { apiUrl: API_URL, operatorId: op2.operator_id, token: op2.token } });
     await c2.handleMessage({ type: 'addAccount', username: 'mugen_bri' });
-    await one.c.handleMessage({ type: 'startSession', vpnConfirmed: true });
-    await c2.handleMessage({ type: 'startSession', vpnConfirmed: true });
+    await one.c.handleMessage({ type: 'startSession' });
+    await c2.handleMessage({ type: 'startSession' });
     const [a, b] = await Promise.all([one.c.handleMessage({ type: 'claimNext' }), c2.handleMessage({ type: 'claimNext' })]);
     assert.notEqual(a.view.currentTarget.target_id, b.view.currentTarget.target_id);
   });
 
   test('pausing hands the target back to the queue', async () => {
     const { h, c } = await ready();
-    await c.handleMessage({ type: 'startSession', vpnConfirmed: true });
+    await c.handleMessage({ type: 'startSession' });
     await c.handleMessage({ type: 'claimNext' });
     const r = await c.handleMessage({ type: 'pauseSession' });
     assert.equal(r.view.currentTarget, null);
@@ -117,7 +143,7 @@ describe('target workflow', () => {
     const { c } = await ready();
     const second = await c.handleMessage({ type: 'addAccount', username: 'second.acct' });
     const otherId = second.view.accounts.find((a) => a.username === 'second.acct').account_id;
-    await c.handleMessage({ type: 'startSession', vpnConfirmed: true });
+    await c.handleMessage({ type: 'startSession' });
     await c.handleMessage({ type: 'claimNext' });
     assert.equal((await c.handleMessage({ type: 'selectAccount', accountId: otherId })).error.code, 'TARGET_OPEN');
   });
@@ -125,7 +151,7 @@ describe('target workflow', () => {
   test('heartbeat keeps the hold alive; CLAIM_LOST clears it with a notice', async () => {
     const one = await ready();
     const { h, c } = one;
-    await c.handleMessage({ type: 'startSession', vpnConfirmed: true });
+    await c.handleMessage({ type: 'startSession' });
     await c.handleMessage({ type: 'claimNext' });
     h.advanceMinutes(10);
     await c.handleAlarm(ALARMS.HEARTBEAT);
@@ -147,13 +173,13 @@ describe('target workflow', () => {
 describe('reliability', () => {
   test('offline work is kept, survives a service worker restart, and syncs once', async () => {
     const { h, net, area, c, callApi } = await ready();
-    await c.handleMessage({ type: 'startSession', vpnConfirmed: true });
+    await c.handleMessage({ type: 'startSession' });
     await c.handleMessage({ type: 'claimNext' });
     net.online = false;
     let r = await c.handleMessage({ type: 'completeTarget', status: 'FOLLOWED' });
     assert.equal(r.ok, true);
     assert.equal(r.view.sync.pending, 1);
-    assert.equal(r.view.recent[0].sync, 'pending');
+    assert.equal(r.view.recentFollows[0].sync, 'pending');
     assert.equal(r.view.selectedAccount.today.follows, 1, 'pending work still counts toward today');
     assert.equal(r.view.selectedAccount.today.pendingFollows, 1);
     r = await c.handleMessage({ type: 'recordManual', activityType: 'FOLLOW', targetUsername: 'walkin', notes: 'met at event' });
@@ -181,7 +207,7 @@ describe('reliability', () => {
 
   test('a retry after a crash mid-sync does not duplicate records', async () => {
     const { h, area, c, callApi } = await ready();
-    await c.handleMessage({ type: 'startSession', vpnConfirmed: true });
+    await c.handleMessage({ type: 'startSession' });
     await c.handleMessage({ type: 'claimNext' });
     // Simulate: request reached the server, but the worker died before clearing the outbox.
     let sentOnce = false;
@@ -248,7 +274,7 @@ describe('reliability', () => {
 
   test('a claim this profile forgot about is recovered from the sheet', async () => {
     const { h, area, c, callApi } = await ready();
-    await c.handleMessage({ type: 'startSession', vpnConfirmed: true });
+    await c.handleMessage({ type: 'startSession' });
     const claimed = (await c.handleMessage({ type: 'claimNext' })).view.currentTarget;
     await area.set({ currentTarget: null }); // e.g. storage write lost in a crash
     const { controller: c2 } = makeController({ area, callApi, clock: h.clock });

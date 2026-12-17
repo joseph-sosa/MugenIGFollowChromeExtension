@@ -48,4 +48,4 @@ The Web App is deployed **Execute as: Me (owner)** and **Who has access: Anyone*
 
 ## Abuse-resistance boundaries
 
-The VPN reminder is informational only. The extension does not hide automation, rotate identities, randomize timing, or try to get around Instagram's limits — it doesn't automate Instagram actions at all.
+The extension has no VPN feature — operators use a browser that is already on their VPN. It does not hide automation, rotate identities, randomize timing, or try to get around Instagram's limits — it doesn't automate Instagram actions at all.

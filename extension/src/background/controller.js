@@ -159,7 +159,10 @@ export function createController({ store, callApi, alarms, now = () => Date.now(
         failed: s.failed.length,
       },
       failed: s.failed.map((f) => ({ id: f.id, kind: f.kind, account_id: f.account_id, createdAt: f.createdAt, error: f.lastError, label: f.label })),
-      recent: s.localLog.slice(0, 15),
+      // Only the selected account's follows, so switching accounts never shows another account's list.
+      recentFollows: selected
+        ? s.localLog.filter((e) => e.account_id === selected.account_id && e.activity_type === 'FOLLOW' && e.activity_status !== 'ATTEMPTED').slice(0, 10)
+        : [],
       notice: s.notice,
       now: now(),
     };
@@ -338,8 +341,8 @@ export function createController({ store, callApi, alarms, now = () => Date.now(
       };
       if (changedOperator) {
         // A different operator on this profile: don't carry over the previous one's local data.
-        Object.assign(patch, { accounts: [], selectedAccountId: null, currentTarget: null, serverCounts: { localDay: null, serverDay: null, counts: {} }, session: { state: 'IDLE', startedAt: null, pausedAt: null, vpnConfirmedAt: null }, localLog: [] });
-        if (s.outbox.length) patch.notice = { kind: 'warning', text: `Connected as ${pinged.operator.operator_name}. ${s.outbox.length} unsynced record(s) from the previous operator were kept and will be retried.` };
+        Object.assign(patch, { accounts: [], selectedAccountId: null, currentTarget: null, serverCounts: { localDay: null, serverDay: null, counts: {} }, session: { state: 'IDLE', startedAt: null, pausedAt: null }, localLog: [] });
+        if (s.outbox.length) patch.notice = { kind: 'warning', text: `Connected as ${pinged.operator.operator_name}. ${s.outbox.length} unsaved record(s) from the previous operator were kept and will be retried.` };
       }
       await commit(s, patch);
       await bestEffortSync(s);
@@ -396,15 +399,14 @@ export function createController({ store, callApi, alarms, now = () => Date.now(
       return commit(s, { accounts, selectedAccountId });
     },
 
-    async startSession({ vpnConfirmed }) {
+    async startSession() {
       const s = await store.getAll();
       requireConfigured(s);
-      if (!vpnConfirmed) throw new UserError('VPN_UNCONFIRMED', 'Please confirm the VPN reminder before starting.');
       const acc = selectedAccount(s);
       if (!acc) throw new UserError('NO_ACCOUNT', 'Add or select an Instagram account first.');
       if (acc.status !== 'ACTIVE') throw new UserError('ACCOUNT_INACTIVE', `@${acc.username} is paused. Set it to active first.`);
       const iso = new Date(now()).toISOString();
-      return commit(s, { session: { state: 'ACTIVE', startedAt: s.session.state === 'ACTIVE' ? s.session.startedAt : iso, pausedAt: null, vpnConfirmedAt: iso } });
+      return commit(s, { session: { state: 'ACTIVE', startedAt: s.session.state === 'ACTIVE' ? s.session.startedAt : iso, pausedAt: null } });
     },
 
     async pauseSession() {

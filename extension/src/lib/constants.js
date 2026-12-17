@@ -29,7 +29,7 @@ export function defaultState() {
     operator: null, // { operator_id, operator_name, status }
     accounts: [], // [{ account_id, username, status, ... }]
     selectedAccountId: null,
-    session: { state: 'IDLE', startedAt: null, pausedAt: null, vpnConfirmedAt: null },
+    session: { state: 'IDLE', startedAt: null, pausedAt: null },
     currentTarget: null, // { target_id, username, account_id, claimed_at, claim_expires_at, lastHeartbeatAt }
     claimTtlMinutes: DEFAULTS.claimTtlMinutes,
     serverCounts: { localDay: null, serverDay: null, counts: {} },

@@ -73,7 +73,7 @@ function progressCard() {
       h('div', { class: 'done', style: `width:${pctDone}%` }),
       h('div', { class: 'waiting', style: `width:${pctWait}%` })),
     h('div', { class: 'small muted' },
-      t.pendingFollows ? `${t.syncedFollows} synced · ${t.pendingFollows} waiting to sync` : 'All of today\u2019s activity is synced',
+      t.pendingFollows ? `${t.syncedFollows} saved · ${t.pendingFollows} waiting to save` : 'All of today\u2019s activity is up to date',
       view.accounts.length > 1 ? ` · ${view.totals.follows} across all accounts` : ''));
 }
 
@@ -86,13 +86,9 @@ function sessionCard() {
         h('div', { class: 'small muted' }, `Started ${timeAgo(s.startedAt, view.now)}`)),
       h('button', { disabled: busy, onclick: () => act('pauseSession') }, 'Pause'));
   }
-  const box = h('input', { type: 'checkbox', id: 'vpn-ok' });
-  const start = h('button', { class: 'primary', disabled: true, onclick: () => act('startSession', { vpnConfirmed: box.checked }) }, s.state === 'PAUSED' ? 'Resume session' : 'Start session');
-  box.addEventListener('change', () => { start.disabled = busy || !box.checked; });
-  return h('div', { class: 'card stack' },
-    h('div', { class: 'banner warning' }, h('div', { class: 'grow' }, 'Before you start: check that your VPN is on and connected. This is a reminder only \u2014 the extension does not check or change your VPN.')),
-    h('label', { class: 'check', for: 'vpn-ok' }, box, h('span', {}, 'My VPN is ready')),
-    start);
+  return h('div', { class: 'row card' },
+    h('div', { class: 'grow muted' }, s.state === 'PAUSED' ? 'Session paused.' : 'Ready when you are.'),
+    h('button', { class: 'primary', disabled: busy, onclick: () => act('startSession') }, s.state === 'PAUSED' ? 'Resume session' : 'Start session'));
 }
 
 function targetCard() {
@@ -142,14 +138,14 @@ function manualForm() {
   return details;
 }
 
-function activityRow(e, synced) {
+function activityRow(e, synced, { showAccount = true } = {}) {
   const state = synced ? 'synced' : e.sync;
-  const stateLabel = { synced: 'Synced', pending: 'Waiting to sync', failed: 'Not saved' }[state];
+  const stateLabel = { synced: 'Saved', pending: 'Waiting to save', failed: 'Couldn\u2019t save' }[state];
   return h('li', {},
     h('div', { class: 'grow' },
       h('div', {}, `${TYPE_LABELS[e.activity_type] || e.activity_type}${e.target_username ? ` @${e.target_username}` : ''}`),
       h('div', { class: 'small muted' },
-        `${STATUS_LABELS[e.activity_status] || e.activity_status} · ${timeAgo(e.created_at, view.now)}${e.account_username ? ` · as @${e.account_username}` : ''}`),
+        `${STATUS_LABELS[e.activity_status] || e.activity_status} · ${timeAgo(e.created_at, view.now)}${showAccount && e.account_username ? ` · as @${e.account_username}` : ''}`),
       e.note ? h('div', { class: 'small muted' }, e.note) : null,
       e.notes ? h('div', { class: 'small muted' }, e.notes) : null,
       e.error && state !== 'synced' ? h('div', { class: 'small', style: 'color:var(--bad)' }, e.error) : null),
@@ -158,15 +154,18 @@ function activityRow(e, synced) {
 }
 
 function recentCard() {
-  if (!view.recent.length) return null;
-  return h('div', {}, h('h2', {}, 'Recent on this computer'),
-    h('ul', { class: 'list' }, view.recent.slice(0, 5).map((e) => activityRow(e, false))));
+  const acc = view.selectedAccount;
+  if (!acc) return null;
+  return h('div', {}, h('h2', { style: 'text-transform:none;letter-spacing:0;font-size:13px' }, `Recently followed on @${acc.username}`),
+    view.recentFollows.length
+      ? h('ul', { class: 'list' }, view.recentFollows.slice(0, 5).map((e) => activityRow(e, false, { showAccount: false })))
+      : h('div', { class: 'small muted' }, 'No follows from this account yet.'));
 }
 
 function failedCard() {
   if (!view.failed.length) return null;
   return h('div', { class: 'card stack' },
-    h('h2', {}, 'Not saved to the sheet'),
+    h('h2', {}, 'Couldn\u2019t save to the sheet'),
     h('ul', { class: 'list' }, view.failed.map((f) => h('li', {},
       h('div', { class: 'grow' }, h('div', {}, f.label || f.id), h('div', { class: 'small muted' }, f.error ? f.error.message : '')),
       h('button', { class: 'small', disabled: busy, onclick: () => act('retryFailed', { id: f.id }) }, 'Retry'),
@@ -206,7 +205,7 @@ function renderAccounts() {
     return h('li', {},
       h('div', { class: 'grow' },
         h('div', {}, h('strong', {}, `@${a.username}`), selected ? h('span', { class: 'small muted' }, ' \u2014 selected') : null),
-        h('div', { class: 'small muted' }, `${a.today.follows} / ${view.dailyGoal} follows today${a.today.pending ? ` (${a.today.pending} waiting to sync)` : ''}`)),
+        h('div', { class: 'small muted' }, `${a.today.follows} / ${view.dailyGoal} follows today${a.today.pending ? ` (${a.today.pending} waiting to save)` : ''}`)),
       h('span', { class: `pill ${a.status}` }, a.status),
       selected ? null : h('button', { class: 'small', disabled: busy || !!view.currentTarget, onclick: () => act('selectAccount', { accountId: a.account_id }) }, 'Use'),
       h('button', { class: 'small', disabled: busy, onclick: () => act('setAccountStatus', { accountId: a.account_id, status: a.status === 'ACTIVE' ? 'PAUSED' : 'ACTIVE' }) }, a.status === 'ACTIVE' ? 'Pause' : 'Resume'),
@@ -244,7 +243,7 @@ function renderHistory() {
   if (!historyData) { el.append(h('div', { class: 'muted' }, 'Open this tab to load your history from the sheet.')); return; }
   const names = Object.fromEntries(view.accounts.map((a) => [a.account_id, a.username]));
   if (historyData.local.length) {
-    el.append(h('h2', {}, 'Waiting to sync'), h('ul', { class: 'list' }, historyData.local.map((e) => activityRow(e, false))));
+    el.append(h('h2', {}, 'Waiting to save'), h('ul', { class: 'list' }, historyData.local.map((e) => activityRow(e, false))));
   }
   if (historyData.error) el.append(h('div', { class: 'banner error' }, h('div', { class: 'grow', text: `Could not load history from the sheet: ${historyData.error}` })));
   el.append(h('h2', {}, 'Saved in the sheet'));
@@ -258,13 +257,13 @@ function renderSync() {
   const s = view.sync;
   const el = clear($('sync'));
   let status;
-  if (s.held) status = h('div', { style: 'color:var(--bad)' }, `Sync stopped: ${s.held.message}`);
-  else if (s.lastError && s.pending) status = h('div', { style: 'color:var(--warn)' }, `Not synced \u2014 will retry automatically. (${s.lastError.message})`);
-  else status = h('div', { class: 'muted' }, `Last synced ${timeAgo(s.lastSyncAt, view.now)}`);
+  if (s.held) status = h('div', { style: 'color:var(--bad)' }, `Updates stopped: ${s.held.message}`);
+  else if (s.lastError && s.pending) status = h('div', { style: 'color:var(--warn)' }, `Couldn\u2019t update \u2014 will retry automatically. (${s.lastError.message})`);
+  else status = h('div', { class: 'muted' }, `Last updated ${timeAgo(s.lastSyncAt, view.now)}`);
   el.append(h('div', { class: 'row' },
     h('div', { class: 'grow' }, status,
-      h('div', { class: 'muted' }, s.pending ? `${s.pending} record(s) waiting to sync` : 'Nothing waiting to sync', s.failed ? ` · ${s.failed} not saved` : '')),
-    h('button', { class: 'small', disabled: busy, onclick: () => act('syncNow') }, busy ? 'Working\u2026' : 'Sync now')));
+      h('div', { class: 'muted' }, s.pending ? `${s.pending} record(s) waiting to save` : 'Everything is up to date', s.failed ? ` · ${s.failed} couldn\u2019t save` : '')),
+    h('button', { class: 'small', disabled: busy, onclick: () => act('syncNow') }, busy ? 'Working\u2026' : 'Update now')));
 }
 
 // ----------------------------------------------------------------- render
