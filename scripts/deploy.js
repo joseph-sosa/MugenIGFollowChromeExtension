@@ -16,7 +16,6 @@
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -36,16 +35,13 @@ function step(message) {
 
 /** Runs the locally installed clasp with node directly (no shell, works on Windows). */
 function clasp(claspArgs, { capture = false } = {}) {
-  let bin;
-  try {
-    const require = createRequire(import.meta.url);
-    const pkgPath = require.resolve('@google/clasp/package.json');
-    const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
-    const rel = typeof pkg.bin === 'string' ? pkg.bin : pkg.bin.clasp;
-    bin = path.join(path.dirname(pkgPath), rel);
-  } catch {
-    fail('clasp is not installed. Run "npm install" first.');
-  }
+  // Read clasp's package.json from node_modules directly: clasp 3 doesn't
+  // export it, so require.resolve('@google/clasp/package.json') fails.
+  const pkgPath = path.join(root, 'node_modules', '@google', 'clasp', 'package.json');
+  const pkg = readJson(pkgPath);
+  if (!pkg || !pkg.bin) fail('clasp is not installed. Run "npm install" first.');
+  const bin = path.join(path.dirname(pkgPath), typeof pkg.bin === 'string' ? pkg.bin : pkg.bin.clasp);
+  if (!fs.existsSync(bin)) fail('clasp looks incomplete. Run "npm install" again.');
   const res = spawnSync(process.execPath, [bin, ...claspArgs], {
     cwd: appsDir,
     encoding: 'utf8',
@@ -53,7 +49,7 @@ function clasp(claspArgs, { capture = false } = {}) {
   });
   if (res.status !== 0) {
     if (capture) process.stderr.write(res.stderr || res.stdout || '');
-    fail(`clasp ${claspArgs[0]} failed. If it mentions authorization, run "npx clasp login"; if it mentions the Apps Script API, turn it on at https://script.google.com/home/usersettings.`);
+    fail(`clasp ${claspArgs.find((a) => !a.startsWith('-'))} failed. If it mentions authorization, run "npx clasp login"; if it mentions the Apps Script API, turn it on at https://script.google.com/home/usersettings.`);
   }
   return res.stdout || '';
 }
