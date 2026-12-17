@@ -128,9 +128,9 @@ function progressRow() {
   if (done > 0) svg.append(circle(done >= 1 ? '#1f8a4c' : '#6d4aff', Math.max(0.01, done * c)));
 
   const subParts = [];
-  if (t.targetsLeft !== null && t.targetsLeft !== undefined) subParts.push(`${plural(t.targetsLeft, 'profile', 'profiles')} left in your list`);
+  if (t.targetsLeft !== null && t.targetsLeft !== undefined) subParts.push(`${plural(t.targetsLeft, 'profile', 'profiles')} waiting for @${acc.username}`);
   if (t.pendingFollows) subParts.push(`${t.pendingFollows} waiting to save`);
-  if (view.accounts.length > 1) subParts.push(`${view.totals.follows} on all accounts`);
+  if (view.accounts.length > 1) subParts.push(`${plural(view.totals.follows, 'follow', 'follows')} today on your ${view.accounts.length} accounts`);
   return h('div', { class: 'progress-row', role: 'group', 'aria-label': `${t.follows} of ${goal} follows today` },
     h('div', { class: 'ring' }, svg, h('div', { class: 'count' }, h('div', {}, String(t.follows), h('small', {}, `of ${goal}`)))),
     h('div', { class: 'progress-text' },
@@ -303,7 +303,7 @@ function renderAccounts() {
         selected ? h('span', { class: 'check' }, '\u2713 In use') : null),
       h('div', { class: 'bar' }, h('div', { style: `width:${pct}%` })),
       h('div', { class: 'row2' },
-        h('span', {}, `${a.today.follows} / ${view.dailyGoal} today${left !== null && left !== undefined ? ` \u00b7 ${left} left` : ''}`),
+        h('span', {}, `${a.today.follows} of ${view.dailyGoal} follows today${left !== null && left !== undefined ? ` \u00b7 ${plural(left, 'profile', 'profiles')} waiting` : ''}`),
         h('span', { class: 'acts' },
           h('button', { class: 'text', disabled: busy, onclick: stop(() => act('setAccountStatus', { accountId: a.account_id, status: a.status === 'ACTIVE' ? 'PAUSED' : 'ACTIVE' })) }, a.status === 'ACTIVE' ? 'Pause' : 'Resume'),
           h('button', {
