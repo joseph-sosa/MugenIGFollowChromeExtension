@@ -203,3 +203,46 @@ describe('readable names', () => {
     assert.ok(!h.rows('Targets').some((r) => r.assigned_account === 'alex_one'));
   });
 });
+
+describe('finished targets show the account that did them', () => {
+  test('following an unassigned target records the account', () => {
+    const { h, alex, a1 } = setup();
+    h.addTargets(['loose_one']);
+    h.g.importCsv(csv([]), { tab: 'Targets' });
+    const t = alex('claimNext', { account_id: a1.account_id }).data.target;
+    alex('updateStatus', { target_id: t.target_id, status: 'FOLLOWED', account_id: a1.account_id, activity_id: 'own-000001' });
+    const row = h.rows('Targets').find((r) => r.target_id === t.target_id);
+    assert.deepEqual([row.assigned_account, row.assigned_operator], ['alex_one', 'Alex']);
+  });
+
+  test('upgrade backfills older finished targets from the ActivityLog', () => {
+    const { h, alex, a1 } = setup();
+    h.addTargets(['old_follow']);
+    const t = alex('claimNext', { account_id: a1.account_id }).data.target;
+    alex('updateStatus', { target_id: t.target_id, status: 'FOLLOWED', account_id: a1.account_id, activity_id: 'old-000001' });
+    // Simulate a row finished by the previous version: no account recorded.
+    const s = h.sheet('Targets');
+    const i = s.data.findIndex((r) => r[0] === t.target_id);
+    ['assigned_account', 'assigned_operator', 'assigned_account_id'].forEach((c) => { s.data[i][s.data[0].indexOf(c)] = ''; });
+    h.g.setupSheets_();
+    const row = h.rows('Targets').find((r) => r.target_id === t.target_id);
+    assert.deepEqual([row.assigned_account, row.assigned_operator], ['alex_one', 'Alex']);
+  });
+});
+
+describe('upgrade retry cooldown', () => {
+  test('a failing upgrade is not retried on every request', () => {
+    const h = createHarness();
+    h.g.setupSheets_();
+    h.props.set('SCHEMA_VERSION', '1');
+    const op = h.g.addOperator_('Alex');
+    h.spreadsheet.sheets.delete('ActivityLog'); // makes the upgrade fail
+    const c = h.client(op);
+    c('ping');
+    const tried = h.props.get('SCHEMA_UPGRADE_TRIED_AT');
+    assert.ok(tried);
+    h.advanceMinutes(2);
+    assert.equal(c('ping').ok, true, 'within the cooldown the request goes through without retrying');
+    assert.equal(h.props.get('SCHEMA_UPGRADE_TRIED_AT'), tried);
+  });
+});

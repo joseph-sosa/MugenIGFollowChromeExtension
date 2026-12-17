@@ -258,7 +258,9 @@ function apiUpdateStatus_(operator, p) {
     const heldByMe = t.status === 'CLAIMED' && t.claimed_by_id === operator.operator_id;
     const unclaimed = t.status === 'PENDING' || t.status === '' || (t.status === 'CLAIMED' && !t.claimed_by_id);
     if (heldByMe || unclaimed) {
-      targets.update(t, { status, claimed_by: operator.operator_name, claimed_by_id: operator.operator_id, claim_expires_at: '', updated_at: iso });
+      // Record which account actually did it, so finished rows always show an account.
+      targets.update(t, Object.assign({ status, claimed_by: operator.operator_name, claimed_by_id: operator.operator_id, claim_expires_at: '', updated_at: iso },
+        assignmentFields_({ account_id: acc.account_id, username: acc.username, operator_name: operator.operator_name })));
       targetUpdated = true;
     } else if (t.status === status) {
       reason = 'ALREADY_SET';

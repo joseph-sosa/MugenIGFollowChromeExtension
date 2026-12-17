@@ -14,8 +14,9 @@ const API_VERSION = '1';
  * automatically via setupSheets_, so nobody has to run "Set up sheets".
  *   1 — original layout
  *   2 — readable name columns, hidden *_id columns, target assignment
+ *   3 — finished targets show the account that did them (backfilled from ActivityLog)
  */
-const SCHEMA_VERSION = 2;
+const SCHEMA_VERSION = 3;
 
 const SHEETS = {
   OPERATORS: 'Operators',

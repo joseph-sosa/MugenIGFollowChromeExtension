@@ -32,7 +32,7 @@ describe('automatic sheet upgrade', () => {
     const c = h.client(op);
     const state = c('getState');
     assert.equal(state.ok, true, JSON.stringify(state.error));
-    assert.equal(h.props.get('SCHEMA_VERSION'), '2');
+    assert.equal(h.props.get('SCHEMA_VERSION'), '3');
     assert.equal(h.rows('InstagramAccounts')[0].operator, 'Sarah');
     assert.equal(h.rows('Targets')[0].assigned_account, 'nknknk');
     const t = c('claimNext', { account_id: 'acc_1111111111111111' });
@@ -60,7 +60,7 @@ describe('automatic sheet upgrade', () => {
   test('opening the sheet upgrades it too, even if building the menu fails', () => {
     const { h } = oldSheet();
     try { h.g.onOpen(); } catch { /* no SpreadsheetApp.getUi() in tests */ }
-    assert.equal(h.props.get('SCHEMA_VERSION'), '2');
+    assert.equal(h.props.get('SCHEMA_VERSION'), '3');
   });
 });
 

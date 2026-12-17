@@ -67,6 +67,8 @@ function setupSheets_() {
       if (orderColumns_(sheet, HEADERS[name])) report.push(`Arranged the columns in "${name}".`);
       formatSheet_(sheet, name);
     });
+    const backfilled = backfillFinishedAssignmentsUnlocked_();
+    if (backfilled) report.push(`Filled in the account for ${backfilled} finished target(s) from the ActivityLog.`);
     const names = refreshDisplayNamesUnlocked_();
     if (names) report.push(`Filled in ${names} name cell(s).`);
     const split = rebalanceTargetsUnlocked_();
@@ -82,8 +84,15 @@ function setupSheets_() {
  * every API request, when the sheet is opened, and by the cleanup trigger.
  */
 function ensureSchema_() {
-  const current = parseInt(PropertiesService.getScriptProperties().getProperty('SCHEMA_VERSION'), 10) || 0;
+  const props = PropertiesService.getScriptProperties();
+  const current = parseInt(props.getProperty('SCHEMA_VERSION'), 10) || 0;
   if (current >= SCHEMA_VERSION) return false;
+  // If an upgrade fails, don't retry it on every request (that would keep the
+  // sheet busy); try again at most every 10 minutes. The menu always runs it.
+  const lastTry = parseInt(props.getProperty('SCHEMA_UPGRADE_TRIED_AT'), 10) || 0;
+  const nowMs = now_().getTime();
+  if (nowMs - lastTry < 10 * 60 * 1000) return false;
+  props.setProperty('SCHEMA_UPGRADE_TRIED_AT', String(nowMs));
   setupSheets_();
   return true;
 }

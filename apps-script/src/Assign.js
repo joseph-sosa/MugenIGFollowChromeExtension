@@ -130,6 +130,34 @@ function rebalanceTargetsUnlocked_(tables) {
 }
 
 /**
+ * Fills assigned_account on finished targets that have none, using the
+ * account from the latest ActivityLog row for that target. Returns the count.
+ */
+function backfillFinishedAssignmentsUnlocked_() {
+  const operatorsTable = new Table(SHEETS.OPERATORS);
+  const accountsTable = new Table(SHEETS.ACCOUNTS);
+  const targetsTable = new Table(SHEETS.TARGETS);
+  const L = nameLookups_(accountsTable, operatorsTable, null);
+  const lastAccount = {};
+  new Table(SHEETS.ACTIVITY).rows().forEach((r) => {
+    if (!r.target_id || !r.account_id) return;
+    const t = parseTime_(r.created_at) || 0;
+    if (!lastAccount[r.target_id] || t >= lastAccount[r.target_id].t) lastAccount[r.target_id] = { t, id: r.account_id };
+  });
+  let filled = 0;
+  targetsTable.rows().forEach((row) => {
+    if (FINAL_TARGET_STATUSES.indexOf(row.status) === -1 || row.assigned_account_id) return;
+    const hit = lastAccount[row.target_id];
+    const acc = hit && L.accounts[hit.id];
+    if (!acc) return;
+    targetsTable.setFields(row, assignmentFields_({ account_id: acc.account_id, username: acc.username, operator_name: L.operatorName(acc.operator_id) }));
+    filled++;
+  });
+  if (filled) targetsTable.writeColumns(['assigned_account_id', 'assigned_account', 'assigned_operator']);
+  return filled;
+}
+
+/**
  * Re-derives every readable name column from the hidden IDs. Only writes
  * columns that actually changed. Run after renames and by "Set up sheets".
  */
