@@ -1,0 +1,161 @@
+# Mugen IG Follow — Chrome Extension
+
+A Chrome extension (Manifest V3) that lets two Mugen operators coordinate Instagram outreach from a shared Google Sheet. Each operator works in their own Chrome profile, registers the Instagram accounts they work from, takes targets one at a time from a shared queue, and records what they did. Google Apps Script sits between the extension and the sheet and makes sure two operators never get the same target.
+
+**What it does not do:** it never asks for, reads or stores Instagram passwords, cookies or session tokens; it does not run any script on Instagram pages; it does not follow, message or click anything automatically. Operators log in to Instagram and do every action themselves; the extension tracks and coordinates the work.
+
+```
+Chrome profile (operator A) ─┐                        ┌─ Operators
+                             ├─► Apps Script Web App ─┼─ InstagramAccounts
+Chrome profile (operator B) ─┘   (auth + locking)     ├─ Targets
+                                                      └─ ActivityLog   (Google Sheet)
+```
+
+## Contents
+
+- [Repository layout](#repository-layout)
+- [1. Spreadsheet setup](#1-spreadsheet-setup)
+- [2. Apps Script deployment](#2-apps-script-deployment)
+- [3. Add operators](#3-add-operators)
+- [4. Install the extension](#4-install-the-extension)
+- [5. Configure each operator's profile](#5-configure-each-operators-profile)
+- [Daily use](#daily-use)
+- [Development and tests](#development-and-tests)
+- [GitHub setup](#github-setup)
+- More docs: [Architecture](docs/ARCHITECTURE.md) · [Spreadsheet sharing & operator access](docs/SHEETS_ACCESS.md) · [Security](docs/SECURITY.md) · [Testing](docs/TESTING.md) · [Decisions](docs/DECISIONS.md)
+
+## Repository layout
+
+```
+MugenIGFollowChromeExtension/
+├── extension/                 Load this folder in chrome://extensions
+│   ├── manifest.json
+│   ├── public/icons/
+│   └── src/
+│       ├── background/        Service worker + controller (sync, claims, outbox)
+│       ├── lib/               API client, validation, outbox, storage helpers
+│       ├── popup/             Toolbar popup (Today / Accounts / History)
+│       ├── options/           Settings page
+│       └── ui/                Shared styles and DOM helpers
+├── apps-script/               Google Apps Script API (bound to the sheet)
+│   ├── appsscript.json
+│   ├── .clasp.json.example
+│   └── src/                   Config, Validation, Sheets, Auth, Api, Code, Setup
+├── config/
+│   └── operator-config.example.json   Template for an operator's settings file
+├── docs/
+├── scripts/check-syntax.js    `npm run check` — parses every source file
+├── tests/                     Node tests (no dependencies): API + extension logic
+├── package.json
+└── README.md
+```
+
+## 1. Spreadsheet setup
+
+1. In Google Drive, create a new Google Sheet, for example **Mugen IG Follow**. You (the project owner) own it.
+2. Leave it empty for now — the script creates the tabs.
+
+The script creates four tabs with these columns (you may add extra columns of your own; the API finds columns by name and keeps anything else you add):
+
+| Tab | Columns |
+| --- | --- |
+| Operators | operator_id, operator_name, status, created_at, updated_at |
+| InstagramAccounts | account_id, operator_id, username, status, created_at, updated_at |
+| Targets | target_id, username, status, claimed_by, claimed_at, claim_expires_at, updated_at |
+| ActivityLog | activity_id, operator_id, account_id, target_id, activity_type, activity_status, created_at, notes |
+
+Target statuses: `PENDING`, `CLAIMED`, `FOLLOWED`, `SKIPPED`, `ERROR`.
+Activity status: `COMPLETED` (operator confirmed it in the target workflow), `ATTEMPTED` (tried but hit a problem), `RECORDED` (logged manually by the operator).
+
+## 2. Apps Script deployment
+
+### Copy the code (no tools needed)
+
+1. In the sheet: **Extensions → Apps Script**. Name the project **Mugen IG Follow API**.
+2. **Project Settings** (gear) → tick **Show "appsscript.json" manifest file in editor**. Open `appsscript.json` and replace its contents with [`apps-script/appsscript.json`](apps-script/appsscript.json). Change `timeZone` if you're not on US Central time — it decides when "today" starts for daily totals.
+3. Delete the default `Code.gs`. For each file in [`apps-script/src/`](apps-script/src) create a script file with the same name (`Config`, `Validation`, `Sheets`, `Auth`, `Api`, `Code`, `Setup`) and paste its contents. Click **Save**.
+4. Go back to the sheet and reload it. A **Mugen IG Follow** menu appears (it can take a few seconds).
+5. **Mugen IG Follow → Set up sheets**. Google asks you to authorize the script the first time — it only requests access to *this* spreadsheet, its menus and its triggers.
+6. **Mugen IG Follow → Install automatic claim cleanup** (returns abandoned targets to the queue every 15 minutes).
+
+Alternatively, use [clasp](https://github.com/google/clasp): copy `apps-script/.clasp.json.example` to `apps-script/.clasp.json` (git-ignored), put in your script ID, then `npx @google/clasp login` and `npx @google/clasp push`.
+
+### Deploy the Web App
+
+1. In the Apps Script editor: **Deploy → New deployment → Select type: Web app**.
+2. **Execute as: Me**. **Who has access: Anyone**. (Why "Anyone" is acceptable and what it means: [docs/SECURITY.md](docs/SECURITY.md).)
+3. **Deploy**, then copy the **Web app URL** (ends in `/exec`).
+
+**After changing the code later:** Deploy → Manage deployments → ✏️ edit → Version: **New version** → Deploy. This keeps the same URL, so operators don't have to change anything.
+
+### Optional script properties
+
+Project Settings → Script Properties:
+
+| Property | Default | Meaning |
+| --- | --- | --- |
+| `CLAIM_TTL_MINUTES` | 15 | How long a target stays held without a heartbeat (2–240). |
+| `SPREADSHEET_ID` | (bound sheet) | Only if the script is *not* bound to the sheet. Also change the scope `spreadsheets.currentonly` to `spreadsheets` in `appsscript.json`. |
+
+`OPKEY_…` properties are created by the menu — don't edit them by hand.
+
+### Add targets
+
+Paste Instagram usernames (or profile links) into the `username` column of **Targets**, one per row. Then run **Mugen IG Follow → Check targets**: it fills in `target_id` and `PENDING`, tidies usernames, and lists rows the extension will skip (invalid usernames, duplicates).
+
+## 3. Add operators
+
+For each person: **Mugen IG Follow → Add operator…**, enter their name. A dialog shows an **Operator ID** and an **Access key** — the key is shown once (only a hash is stored). Send the Web App URL, Operator ID and Access key to that operator privately — never in a group chat or a shared doc. You can fill in a copy of [`config/operator-config.example.json`](config/operator-config.example.json) and send that file instead; name it `something.operator-config.json` so Git ignores it.
+
+To revoke or rotate access: **Disable operator…**, **Re-enable operator…** or **Reset operator access key…**. These are independent of spreadsheet sharing — see [docs/SHEETS_ACCESS.md](docs/SHEETS_ACCESS.md).
+
+## 4. Install the extension
+
+On each operator's computer, in **their own Chrome profile**:
+
+1. Get the `extension` folder (clone the repo, or copy the folder).
+2. Open `chrome://extensions`, turn on **Developer mode** (top right).
+3. **Load unpacked** → choose the `extension` folder.
+4. Pin **Mugen IG Follow** from the puzzle-piece menu so it's always visible.
+
+The Settings page opens automatically after install. To update later, replace the folder's files and press the ↻ reload button on the extension's card.
+
+## 5. Configure each operator's profile
+
+In the Settings page (or popup → **Settings**): paste the Web App URL, Operator ID and Access key — or use **Load settings file…** — then **Test connection and save**. The access key is stored only in this Chrome profile (`chrome.storage.local`) and isn't shown again; leave the field blank later to keep it.
+
+## Daily use
+
+1. **Accounts** tab: add the Instagram accounts you work from (username only).
+2. **Today** tab: pick the account you're currently logged in to on Instagram.
+3. Tick **My VPN is ready** and **Start session**. (Reminder only — the extension doesn't check or change your VPN.)
+4. **Get next target** → **Open profile in a new tab** → do the work on Instagram yourself → press **I followed them**, **Skip**, or **Problem…**. The target is held for you (15 min by default, kept alive automatically while the session is active). **Give this target back** if you won't get to it.
+5. Did something outside the list? **Log activity manually** — it's marked *Logged manually* everywhere.
+6. **Pause** when you step away — your current target goes back to the queue for the other operator.
+
+Work is saved locally first and synced to the sheet. If you're offline it shows **Waiting to sync** and retries on its own; nothing is lost if Chrome closes. The toolbar badge shows how many records are waiting, or **!** if something needs attention.
+
+## Development and tests
+
+Requires Node.js 18+ (no npm packages needed).
+
+```bash
+npm test
+```
+
+The tests load the real Apps Script files into Node with in-memory fakes of SpreadsheetApp, LockService, etc., and drive the real extension controller against them: claim locking, claim expiry and recovery, authorization, de-duplication, offline queueing, service-worker restarts, and permission checks. Manual checks in Chrome (restart, worker suspension) are in [docs/TESTING.md](docs/TESTING.md).
+
+## GitHub setup
+
+The local repository is initialized and committed. No GitHub remote has been configured — that needs your authorization. To publish it:
+
+1. Create an empty **private** repository on GitHub (no README/license), e.g. `MugenIGFollowChromeExtension`.
+2. Sign in to GitHub from your machine with a proper flow — `gh auth login` (GitHub CLI) or Git Credential Manager, which comes with Git for Windows. Never paste a password or token into a chat or commit it.
+3. From this folder:
+
+   ```bash
+   git remote add origin https://github.com/<your-username>/MugenIGFollowChromeExtension.git
+   git push -u origin main
+   ```
+
+Never commit `apps-script/.clasp.json`, `.clasprc.json`, operator settings files or access keys — `.gitignore` already excludes them.

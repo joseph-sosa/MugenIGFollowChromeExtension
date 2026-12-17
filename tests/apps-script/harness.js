@@ -1,0 +1,157 @@
+// Loads the Apps Script sources into a Node vm context with in-memory fakes of
+// SpreadsheetApp, LockService, PropertiesService, Utilities, etc.
+import fs from 'node:fs';
+import path from 'node:path';
+import vm from 'node:vm';
+import crypto from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const SRC = path.resolve(here, '../../apps-script/src');
+
+class FakeRange {
+  constructor(sheet, row, col, nr, nc) {
+    Object.assign(this, { sheet, row, col, nr, nc });
+  }
+  getValues() {
+    const out = [];
+    for (let r = 0; r < this.nr; r++) {
+      const line = this.sheet.data[this.row - 1 + r] || [];
+      const vals = [];
+      for (let c = 0; c < this.nc; c++) {
+        const v = line[this.col - 1 + c];
+        vals.push(v === undefined ? '' : v);
+      }
+      out.push(vals);
+    }
+    return out;
+  }
+  setValues(matrix) {
+    if (matrix.length !== this.nr || matrix.some((r) => r.length !== this.nc)) {
+      throw new Error(`setValues size mismatch: range ${this.nr}x${this.nc}`);
+    }
+    matrix.forEach((vals, r) => {
+      const idx = this.row - 1 + r;
+      while (this.sheet.data.length <= idx) this.sheet.data.push([]);
+      vals.forEach((v, c) => { this.sheet.data[idx][this.col - 1 + c] = v; });
+    });
+    this.sheet.writes++;
+    return this;
+  }
+  setNumberFormat() { return this; }
+  setFontWeight() { return this; }
+}
+
+class FakeSheet {
+  constructor(name) {
+    this.name = name;
+    this.data = [];
+    this.writes = 0;
+  }
+  getLastRow() {
+    for (let i = this.data.length - 1; i >= 0; i--) {
+      if ((this.data[i] || []).some((v) => v !== '' && v !== undefined)) return i + 1;
+    }
+    return 0;
+  }
+  getLastColumn() {
+    return this.data.reduce((m, r) => {
+      let last = 0;
+      (r || []).forEach((v, i) => { if (v !== '' && v !== undefined) last = i + 1; });
+      return Math.max(m, last);
+    }, 0);
+  }
+  getMaxRows() { return Math.max(1000, this.data.length); }
+  getRange(row, col, nr = 1, nc = 1) {
+    if (row < 1 || col < 1 || nr < 1 || nc < 1) throw new Error('bad range');
+    return new FakeRange(this, row, col, nr, nc);
+  }
+  setFrozenRows() {}
+}
+
+class FakeSpreadsheet {
+  constructor() { this.sheets = new Map(); }
+  getSheetByName(n) { return this.sheets.get(n) || null; }
+  insertSheet(n) { const s = new FakeSheet(n); this.sheets.set(n, s); return s; }
+}
+
+export function createHarness({ start = '2026-12-16T15:00:00.000Z' } = {}) {
+  const spreadsheet = new FakeSpreadsheet();
+  const props = new Map();
+  const clock = { now: Date.parse(start) };
+  const lockState = { held: false, acquired: 0, released: 0, failNext: false };
+
+  const context = {
+    console: { log() {}, error() {} },
+    SpreadsheetApp: {
+      getActiveSpreadsheet: () => spreadsheet,
+      openById: () => spreadsheet,
+    },
+    PropertiesService: {
+      getScriptProperties: () => ({
+        getProperty: (k) => (props.has(k) ? props.get(k) : null),
+        setProperty: (k, v) => { props.set(k, String(v)); },
+        deleteProperty: (k) => { props.delete(k); },
+      }),
+    },
+    LockService: {
+      getScriptLock: () => ({
+        tryLock: () => {
+          if (lockState.failNext) { lockState.failNext = false; return false; }
+          if (lockState.held) throw new Error('re-entrant lock in test');
+          lockState.held = true;
+          lockState.acquired++;
+          return true;
+        },
+        releaseLock: () => { lockState.held = false; lockState.released++; },
+      }),
+    },
+    Utilities: {
+      getUuid: () => crypto.randomUUID(),
+      DigestAlgorithm: { SHA_256: 'sha256' },
+      Charset: { UTF_8: 'utf8' },
+      computeDigest: (alg, str) => Array.from(crypto.createHash(alg).update(str, 'utf8').digest()).map((b) => (b > 127 ? b - 256 : b)),
+      formatDate: (d, tz) => new Intl.DateTimeFormat('en-CA', { timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit' }).format(d),
+    },
+    Session: { getScriptTimeZone: () => 'America/Chicago' },
+    ContentService: {
+      MimeType: { JSON: 'application/json' },
+      createTextOutput: (s) => ({ content: s, setMimeType() { return this; } }),
+    },
+  };
+  vm.createContext(context);
+  const code = fs.readdirSync(SRC).filter((f) => f.endsWith('.js')).sort()
+    .map((f) => fs.readFileSync(path.join(SRC, f), 'utf8')).join('\n;\n');
+  vm.runInContext(code + '\n;now_ = function () { return new Date(__clock.now); };', Object.assign(context, { __clock: clock }));
+
+  const g = context;
+  const api = {
+    g, spreadsheet, props, clock, lockState,
+    advanceMinutes(m) { clock.now += m * 60000; },
+    sheet(name) { return spreadsheet.getSheetByName(name); },
+    /** Rows of a tab as objects keyed by header. */
+    rows(name) {
+      const s = spreadsheet.getSheetByName(name);
+      const [header, ...rest] = s.data;
+      return rest.filter((r) => r && r.some((v) => v !== '')).map((r) => Object.fromEntries(header.map((h, i) => [h, r[i] ?? ''])));
+    },
+    addTargets(usernames) {
+      const s = spreadsheet.getSheetByName('Targets');
+      const header = s.data[0];
+      usernames.forEach((u) => {
+        const row = new Array(header.length).fill('');
+        row[header.indexOf('username')] = u;
+        s.data.push(row);
+      });
+    },
+    /** Calls doPost like the Web App would and returns the parsed envelope. */
+    post(body) {
+      const out = g.doPost({ postData: { contents: typeof body === 'string' ? body : JSON.stringify(body) } });
+      return JSON.parse(out.content);
+    },
+    client(op) {
+      return (action, payload) => api.post({ action, operatorId: op.operator_id, token: op.token, payload });
+    },
+  };
+  return api;
+}

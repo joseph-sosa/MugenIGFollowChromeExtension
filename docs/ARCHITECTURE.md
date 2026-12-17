@@ -1,0 +1,88 @@
+# Architecture
+
+## Components
+
+**Google Sheet** — the shared data store (four tabs; see README).
+
+**Apps Script Web App** (`apps-script/src`)
+
+| File | Role |
+| --- | --- |
+| `Code.js` | `doPost` router, JSON envelope, error mapping. `doGet` is a data-free health check. |
+| `Auth.js` | Operator access keys (issue, hash, revoke) and per-request authentication. |
+| `Api.js` | Endpoint handlers. |
+| `Sheets.js` | Header-based table access and `withLock_` (wraps `LockService.getScriptLock()`). |
+| `Validation.js` | `ApiError`, username normalization, input checks, formula-injection guard. |
+| `Config.js` | Constants and Script Properties. |
+| `Setup.js` | Owner menu: set up tabs, check targets, manage operators, claim cleanup trigger. |
+
+**Chrome extension** (`extension/`)
+
+| Part | Role |
+| --- | --- |
+| `background/service-worker.js` | Registers Chrome listeners (messages, alarms, start-up) and wires real dependencies. |
+| `background/controller.js` | All logic: session, claims, heartbeats, outbox, sync, view model. Dependency-injected so it runs in Node tests. |
+| `lib/api-client.js` | `fetch` wrapper: timeout, error codes, no cookies. |
+| `lib/outbox.js` | Pending-record queue helpers: classify errors, back-off. |
+| `popup/` | Today / Accounts / History UI. Only talks to the service worker. |
+| `options/` | Settings page (URL, operator ID, key, daily goal, sync interval). |
+
+## API
+
+`POST <web app url>` with body (sent as `text/plain` to avoid a CORS preflight):
+
+```json
+{ "action": "claimNext", "operatorId": "op_…", "token": "…", "requestId": "…", "payload": { … } }
+```
+
+Response: `{ "ok": true, "data": … }` or `{ "ok": false, "error": { "code", "message" } }`.
+
+| Action | Payload | Notes |
+| --- | --- | --- |
+| `ping` | — | Auth check. |
+| `registerOperator` | `operator_name?` | Confirms identity; optionally sets display name. Operators are created by the owner. |
+| `registerAccount` | `username` | Idempotent. `CONFLICT` if another operator owns it. Re-activates a removed account. |
+| `updateAccount` | `account_id`, `status?`, `username?` | `ACTIVE` / `PAUSED` / `REMOVED`. |
+| `claimNext` | `account_id` | Locked. Returns the operator's existing live claim if any (one at a time), else the first `PENDING` or expired target. Skips invalid and duplicate usernames. |
+| `heartbeat` | `target_id` | Locked. Extends the claim; re-claims if it lapsed and nobody took it; `CLAIM_LOST` otherwise. |
+| `releaseClaim` | `target_id` | Locked. Returns your claim to `PENDING`. |
+| `updateStatus` | `target_id`, `status`, `account_id`, `activity_id`, `notes?`, `created_at?` | Locked. Sets `FOLLOWED`/`SKIPPED`/`ERROR` and writes the activity row in one step. Idempotent on `activity_id`. If the claim was lost the activity is still recorded and the target left alone (`targetUpdated: false, reason`). |
+| `syncActivity` | `records[]` (≤50) | Locked. Manually recorded activity. Per-record `accepted` / `duplicates` / `rejected`. |
+| `getState` | — | Operator, accounts, today's counts per account (script time zone), current claim. |
+| `listActivity` | `account_id?`, `limit?` | Newest first. |
+
+Error codes: `BAD_REQUEST`, `UNAUTHORIZED`, `FORBIDDEN`, `NOT_FOUND`, `CONFLICT`, `CLAIM_LOST`, `BUSY`, `CONFIG_ERROR`, `INTERNAL`.
+
+## Claims
+
+- A claim sets `status=CLAIMED`, `claimed_by`, `claimed_at`, `claim_expires_at = now + CLAIM_TTL_MINUTES`.
+- `claimNext`, `heartbeat`, `releaseClaim`, `updateStatus` and `syncActivity` run under `LockService.getScriptLock()`, so a read-then-write can't interleave with another request. If the lock isn't free within 10 s the call returns `BUSY` and the extension retries.
+- Expired claims are claimable immediately by `claimNext`, and a 15-minute trigger also resets them to `PENDING`.
+- While a session is active the extension sends a heartbeat every ~5 minutes (a third of the TTL).
+
+## Extension state and reliability
+
+Everything is in `chrome.storage.local`; the service worker keeps no state in memory that matters.
+
+```
+completeTarget / recordManual
+        │
+        ▼
+   outbox (storage) ──flush──► Apps Script ──ack──► removed from outbox, log entry "Synced"
+        │                         │
+        │ network / BUSY          │ BAD_REQUEST / NOT_FOUND / CONFLICT
+        ▼                         ▼
+  retry with back-off        moved to "Not saved" (Retry / Dismiss in the popup)
+  (30 s → 30 min)
+        │ UNAUTHORIZED / FORBIDDEN / deployment problems
+        ▼
+  sync "held" until settings are saved — records kept
+```
+
+- **Duplicate prevention:** every record gets a UUID `activity_id` when created; the server ignores ids it has seen. The outbox also refuses duplicate ids. All controller operations run through one queue, so a double click or an alarm firing mid-click can't send two requests.
+- **Service worker suspension / browser restart:** listeners are registered at top level; `onStartup` and every wake-up recreate alarms and resume syncing; the session and current target are restored from storage; `getState` re-adopts a claim the sheet says this operator holds.
+- **Alarms:** `mugen-sync` (every N minutes, default 5), `mugen-retry` (one-shot at the next back-off time), `mugen-heartbeat` (only while holding a target in an active session).
+
+## Daily progress
+
+`getState` returns today's counts per account from `ActivityLog` (follows = `FOLLOW` that isn't `ATTEMPTED`). The popup adds records still waiting in the outbox and shows them separately ("3 synced · 1 waiting to sync"). The daily goal is a per-profile setting.

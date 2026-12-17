@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Mugen IG Follow</title>
+  <link rel="stylesheet" href="../ui/common.css">
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <header class="top">
+    <div class="grow">
+      <h1>Mugen IG Follow</h1>
+      <div id="operator" class="small muted">Not connected</div>
+    </div>
+    <button id="open-settings" class="small" title="Settings">Settings</button>
+  </header>
+
+  <div id="notice" class="hidden"></div>
+
+  <section id="setup" class="hidden pad">
+    <div class="card stack">
+      <h3>Finish setup</h3>
+      <p class="muted">Enter the Web App URL, operator ID and access key from the project owner.</p>
+      <button id="setup-go" class="primary">Open settings</button>
+    </div>
+  </section>
+
+  <main id="app" class="hidden">
+    <nav class="tabs" role="tablist">
+      <button role="tab" data-tab="today" aria-selected="true">Today</button>
+      <button role="tab" data-tab="accounts" aria-selected="false">Accounts</button>
+      <button role="tab" data-tab="history" aria-selected="false">History</button>
+    </nav>
+
+    <section id="tab-today" class="pad stack"></section>
+    <section id="tab-accounts" class="pad stack hidden"></section>
+    <section id="tab-history" class="pad stack hidden"></section>
+
+    <footer id="sync" class="sync"></footer>
+  </main>
+
+  <script type="module" src="popup.js"></script>
+</body>
+</html>

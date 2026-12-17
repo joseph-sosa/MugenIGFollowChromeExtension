@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Mugen IG Follow — Settings</title>
+  <link rel="stylesheet" href="../ui/common.css">
+  <style>
+    body { background: var(--panel); }
+    main { max-width: 620px; margin: 32px auto; padding: 0 16px; }
+    .card { background: #fff; padding: 20px; }
+    .field { margin-bottom: 16px; }
+    .help { font-size: 12px; color: var(--muted); margin-top: 4px; }
+    .err { font-size: 12px; color: var(--bad); margin-top: 4px; }
+    .two { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+    h1 { font-size: 22px; margin-bottom: 4px; }
+  </style>
+</head>
+<body>
+  <main class="stack">
+    <div>
+      <h1>Mugen IG Follow settings</h1>
+      <p class="muted">Each operator uses their own Chrome profile. These settings are saved only in this profile.</p>
+    </div>
+
+    <div id="status"></div>
+
+    <form id="form" class="card" novalidate>
+      <div class="field">
+        <label>Quick setup</label>
+        <div class="row wrap">
+          <button type="button" id="import">Load settings file…</button>
+          <span class="help">If the project owner sent you a settings file (.json), load it here.</span>
+        </div>
+        <input type="file" id="file" accept="application/json,.json" class="hidden">
+      </div>
+
+      <div class="field">
+        <label for="apiUrl">Web App URL</label>
+        <input id="apiUrl" name="apiUrl" autocomplete="off" spellcheck="false" placeholder="https://script.google.com/macros/s/…/exec">
+        <div class="err" data-for="apiUrl"></div>
+      </div>
+
+      <div class="field">
+        <label for="operatorId">Operator ID</label>
+        <input id="operatorId" name="operatorId" autocomplete="off" spellcheck="false" placeholder="op_…">
+        <div class="err" data-for="operatorId"></div>
+      </div>
+
+      <div class="field">
+        <label for="token">Access key</label>
+        <input id="token" name="token" type="password" autocomplete="off" spellcheck="false" placeholder="Paste the access key">
+        <div class="help" id="token-help">Given to you by the project owner. This is not your Instagram password — never enter that here.</div>
+        <div class="err" data-for="token"></div>
+      </div>
+
+      <div class="field">
+        <label for="operatorName">Your name (optional)</label>
+        <input id="operatorName" name="operatorName" maxlength="60" placeholder="Leave blank to keep the name the owner set">
+      </div>
+
+      <div class="two">
+        <div class="field">
+          <label for="dailyGoal">Daily follow goal (per account)</label>
+          <input id="dailyGoal" name="dailyGoal" type="number" min="1" max="500" value="20">
+        </div>
+        <div class="field">
+          <label for="syncIntervalMinutes">Sync every (minutes)</label>
+          <input id="syncIntervalMinutes" name="syncIntervalMinutes" type="number" min="1" max="60" value="5">
+        </div>
+      </div>
+
+      <button type="submit" class="primary" id="save">Test connection and save</button>
+    </form>
+
+    <p class="small muted">The extension never asks for, reads or stores Instagram passwords, cookies or session tokens. You log in to Instagram yourself.</p>
+  </main>
+  <script type="module" src="options.js"></script>
+</body>
+</html>

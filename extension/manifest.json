@@ -1,0 +1,35 @@
+{
+  "manifest_version": 3,
+  "name": "Mugen IG Follow",
+  "version": "2.1.0",
+  "description": "Coordinate Instagram outreach between Mugen operators with a shared Google Sheet.",
+  "minimum_chrome_version": "116",
+  "action": {
+    "default_title": "Mugen IG Follow",
+    "default_popup": "src/popup/popup.html",
+    "default_icon": {
+      "16": "public/icons/icon16.png",
+      "32": "public/icons/icon32.png",
+      "48": "public/icons/icon48.png"
+    }
+  },
+  "icons": {
+    "16": "public/icons/icon16.png",
+    "32": "public/icons/icon32.png",
+    "48": "public/icons/icon48.png",
+    "128": "public/icons/icon128.png"
+  },
+  "options_ui": {
+    "page": "src/options/options.html",
+    "open_in_tab": true
+  },
+  "background": {
+    "service_worker": "src/background/service-worker.js",
+    "type": "module"
+  },
+  "permissions": ["storage", "alarms"],
+  "host_permissions": [
+    "https://script.google.com/*",
+    "https://script.googleusercontent.com/*"
+  ]
+}

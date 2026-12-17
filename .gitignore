@@ -1,0 +1,27 @@
+# Dependencies and tooling
+node_modules/
+coverage/
+.nyc_output/
+*.log
+
+# Packaged extension builds
+*.zip
+*.crx
+*.pem
+
+# Local configuration and secrets — never commit
+.env
+.env.*
+config/*.local.json
+*.operator-config.json
+apps-script/.clasp.json
+.clasp.json
+.clasprc.json
+
+# Editors / OS
+.vscode/*
+!.vscode/extensions.json
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini

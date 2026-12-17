@@ -1,0 +1,8 @@
+{
+  "_comment": "Template for one operator. Copy to <name>.operator-config.json (git-ignored), fill in, and send privately to that operator. They load it from the extension's Settings page.",
+  "apiUrl": "https://script.google.com/macros/s/PASTE_DEPLOYMENT_ID_HERE/exec",
+  "operatorId": "op_0000000000000000",
+  "accessKey": "PASTE_ACCESS_KEY_FROM_THE_SPREADSHEET_MENU",
+  "dailyGoal": 20,
+  "syncIntervalMinutes": 5
+}

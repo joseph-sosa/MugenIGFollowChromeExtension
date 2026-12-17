@@ -1,0 +1,374 @@
+/**
+ * Api.js — endpoint handlers. Each takes (operator, payload) and returns plain
+ * data. Every write happens inside withLock_ so two operators can never
+ * interleave changes to the same rows.
+ */
+
+function publicOperator_(op) {
+  return { operator_id: op.operator_id, operator_name: op.operator_name, status: op.status };
+}
+
+function publicAccount_(a) {
+  return {
+    account_id: a.account_id, username: a.username, status: a.status,
+    created_at: a.created_at, updated_at: a.updated_at,
+  };
+}
+
+function publicTarget_(t) {
+  return {
+    target_id: t.target_id, username: t.username, status: t.status,
+    claimed_at: t.claimed_at, claim_expires_at: t.claim_expires_at,
+  };
+}
+
+function publicActivity_(r) {
+  return {
+    activity_id: r.activity_id, account_id: r.account_id, target_id: r.target_id,
+    activity_type: r.activity_type, activity_status: r.activity_status,
+    created_at: r.created_at, notes: r.notes,
+  };
+}
+
+/** Finds an account that belongs to this operator. NOT_FOUND otherwise (no leaking of others' ids). */
+function requireOwnedAccount_(operator, accountId, opts) {
+  const id = requireId_(accountId, 'account_id');
+  const table = (opts && opts.table) || new Table(SHEETS.ACCOUNTS);
+  const acc = table.find((a) => a.account_id === id && a.operator_id === operator.operator_id);
+  if (!acc || acc.status === 'REMOVED') {
+    throw new ApiError('NOT_FOUND', 'That Instagram account is not registered to you.');
+  }
+  if (opts && opts.requireActive && acc.status !== 'ACTIVE') {
+    throw new ApiError('BAD_REQUEST', `@${acc.username} is ${acc.status.toLowerCase()}. Set it to active first.`);
+  }
+  return acc;
+}
+
+function isClaimExpired_(t, nowMs) {
+  const exp = parseTime_(t.claim_expires_at);
+  return isNaN(exp) || exp <= nowMs;
+}
+
+/** Clears a claim so the target returns to the queue. */
+function releaseTargetRow_(table, t, iso) {
+  table.update(t, { status: 'PENDING', claimed_by: '', claimed_at: '', claim_expires_at: '', updated_at: iso });
+}
+
+// ---------------------------------------------------------------- operators
+
+function apiPing_(operator) {
+  return { operator: publicOperator_(operator), serverTime: now_().toISOString() };
+}
+
+/**
+ * Confirms the operator's identity from a Chrome profile and optionally sets
+ * their display name. Operators themselves are created by the owner (menu).
+ */
+function apiRegisterOperator_(operator, p) {
+  if (p.operator_name === undefined || p.operator_name === '') return { operator: publicOperator_(operator) };
+  const name = sanitizeText_(p.operator_name, 60);
+  if (!name) throw new ApiError('BAD_REQUEST', 'Operator name cannot be empty.');
+  return withLock_(() => {
+    const table = new Table(SHEETS.OPERATORS);
+    const row = table.find((r) => r.operator_id === operator.operator_id);
+    table.update(row, { operator_name: name, updated_at: now_().toISOString() });
+    return { operator: publicOperator_(row) };
+  });
+}
+
+// ---------------------------------------------------------------- accounts
+
+function apiRegisterAccount_(operator, p) {
+  const username = requireUsername_(p.username, 'username');
+  return withLock_(() => {
+    const table = new Table(SHEETS.ACCOUNTS);
+    const iso = now_().toISOString();
+    const live = table.find((a) => a.username === username && a.status !== 'REMOVED');
+    if (live) {
+      if (live.operator_id !== operator.operator_id) {
+        throw new ApiError('CONFLICT', `@${username} is already registered by another operator.`);
+      }
+      return { account: publicAccount_(live), created: false };
+    }
+    const removed = table.find((a) => a.username === username && a.operator_id === operator.operator_id);
+    if (removed) {
+      table.update(removed, { status: 'ACTIVE', updated_at: iso });
+      return { account: publicAccount_(removed), created: false };
+    }
+    const row = table.append({
+      account_id: newId_('acc_'), operator_id: operator.operator_id, username,
+      status: 'ACTIVE', created_at: iso, updated_at: iso,
+    });
+    return { account: publicAccount_(row), created: true };
+  });
+}
+
+function apiUpdateAccount_(operator, p) {
+  return withLock_(() => {
+    const table = new Table(SHEETS.ACCOUNTS);
+    const acc = requireOwnedAccount_(operator, p.account_id, { table });
+    const changes = {};
+    if (p.status !== undefined) changes.status = requireEnum_(p.status, ACCOUNT_STATUSES, 'status');
+    if (p.username !== undefined) {
+      const username = requireUsername_(p.username, 'username');
+      const clash = table.find((a) => a.username === username && a.status !== 'REMOVED' && a.account_id !== acc.account_id);
+      if (clash) throw new ApiError('CONFLICT', `@${username} is already registered.`);
+      changes.username = username;
+    }
+    if (!Object.keys(changes).length) throw new ApiError('BAD_REQUEST', 'Nothing to update.');
+    changes.updated_at = now_().toISOString();
+    table.update(acc, changes);
+    return { account: publicAccount_(acc) };
+  });
+}
+
+// ---------------------------------------------------------------- targets
+
+/**
+ * Atomically claims the next available target for this operator.
+ * Uses LockService.getScriptLock() (via withLock_) so two operators can never
+ * receive the same target. Expired claims are treated as available again.
+ */
+function apiClaimNext_(operator, p) {
+  requireOwnedAccount_(operator, p.account_id, { requireActive: true });
+  return withLock_(() => {
+    const nowMs = now_().getTime();
+    const iso = new Date(nowMs).toISOString();
+    const ttl = getConfig_().claimTtlMinutes;
+    const table = new Table(SHEETS.TARGETS);
+    const rows = table.rows();
+
+    // One active claim per operator: a repeated request returns the same target.
+    const mine = rows.find((t) => t.status === 'CLAIMED' && t.claimed_by === operator.operator_id && !isClaimExpired_(t, nowMs));
+    if (mine) return { target: publicTarget_(mine), reused: true, claimTtlMinutes: ttl };
+
+    const seen = {};
+    let next = null;
+    for (let i = 0; i < rows.length; i++) {
+      const t = rows[i];
+      const username = normalizeUsername_(t.username);
+      if (!username) continue; // invalid row; reported by "Check targets" in the menu
+      const status = t.status || 'PENDING';
+      const busy = FINAL_TARGET_STATUSES.indexOf(status) !== -1 || (status === 'CLAIMED' && !isClaimExpired_(t, nowMs));
+      const available = status === 'PENDING' || (status === 'CLAIMED' && isClaimExpired_(t, nowMs));
+      if (seen[username]) continue; // duplicate username further down the sheet
+      seen[username] = true;
+      if (busy || !available) continue;
+      next = { row: t, username };
+      break;
+    }
+    if (!next) return { target: null, claimTtlMinutes: ttl };
+
+    table.update(next.row, {
+      target_id: next.row.target_id || newId_('tgt_'),
+      username: next.username,
+      status: 'CLAIMED',
+      claimed_by: operator.operator_id,
+      claimed_at: iso,
+      claim_expires_at: new Date(nowMs + ttl * 60000).toISOString(),
+      updated_at: iso,
+    });
+    return { target: publicTarget_(next.row), reused: false, claimTtlMinutes: ttl };
+  });
+}
+
+/** Extends the operator's claim. If it lapsed but nobody took it, re-claims it. */
+function apiHeartbeat_(operator, p) {
+  const targetId = requireId_(p.target_id, 'target_id');
+  return withLock_(() => {
+    const nowMs = now_().getTime();
+    const iso = new Date(nowMs).toISOString();
+    const ttl = getConfig_().claimTtlMinutes;
+    const table = new Table(SHEETS.TARGETS);
+    const t = table.find((r) => r.target_id === targetId);
+    if (!t) throw new ApiError('NOT_FOUND', 'That target no longer exists in the sheet.');
+    const mineStill = t.status === 'CLAIMED' && t.claimed_by === operator.operator_id;
+    const free = t.status === 'PENDING' || t.status === '' || (t.status === 'CLAIMED' && isClaimExpired_(t, nowMs));
+    if (!mineStill && !free) {
+      throw new ApiError('CLAIM_LOST', `@${t.username} is no longer yours — another operator has it or it was finished.`);
+    }
+    const changes = { status: 'CLAIMED', claimed_by: operator.operator_id, claim_expires_at: new Date(nowMs + ttl * 60000).toISOString(), updated_at: iso };
+    if (!mineStill) changes.claimed_at = iso;
+    table.update(t, changes);
+    return { target: publicTarget_(t), claimTtlMinutes: ttl };
+  });
+}
+
+function apiReleaseClaim_(operator, p) {
+  const targetId = requireId_(p.target_id, 'target_id');
+  return withLock_(() => {
+    const table = new Table(SHEETS.TARGETS);
+    const t = table.find((r) => r.target_id === targetId);
+    if (!t || t.status !== 'CLAIMED' || t.claimed_by !== operator.operator_id) return { released: false };
+    releaseTargetRow_(table, t, now_().toISOString());
+    return { released: true };
+  });
+}
+
+/**
+ * Finishes a target (FOLLOWED / SKIPPED / ERROR) and records the operator's
+ * activity in one locked step. Idempotent on activity_id: a retried request
+ * returns { duplicate: true } and changes nothing.
+ *
+ * The activity is always recorded (the operator did the work), but the target
+ * row only changes when the caller still holds the claim or nobody does.
+ */
+function apiUpdateStatus_(operator, p) {
+  const targetId = requireId_(p.target_id, 'target_id');
+  const status = requireEnum_(p.status, FINAL_TARGET_STATUSES, 'status');
+  const activityId = requireId_(p.activity_id, 'activity_id');
+  const notes = sanitizeText_(p.notes, 500);
+  return withLock_(() => {
+    const nowMs = now_().getTime();
+    const iso = new Date(nowMs).toISOString();
+    const accounts = new Table(SHEETS.ACCOUNTS);
+    const acc = requireOwnedAccount_(operator, p.account_id, { table: accounts });
+    const activity = new Table(SHEETS.ACTIVITY);
+    if (activity.find((r) => r.activity_id === activityId)) {
+      return { duplicate: true, targetUpdated: false, activity_id: activityId };
+    }
+    const targets = new Table(SHEETS.TARGETS);
+    const t = targets.find((r) => r.target_id === targetId);
+    if (!t) throw new ApiError('NOT_FOUND', 'That target no longer exists in the sheet.');
+
+    let targetUpdated = false;
+    let reason = '';
+    const heldByMe = t.status === 'CLAIMED' && t.claimed_by === operator.operator_id;
+    const unclaimed = t.status === 'PENDING' || t.status === '' || (t.status === 'CLAIMED' && !t.claimed_by);
+    if (heldByMe || unclaimed) {
+      targets.update(t, { status, claimed_by: operator.operator_id, claim_expires_at: '', updated_at: iso });
+      targetUpdated = true;
+    } else if (t.status === status) {
+      reason = 'ALREADY_SET';
+    } else if (t.status === 'CLAIMED') {
+      reason = 'CLAIM_LOST';
+    } else {
+      reason = 'ALREADY_FINAL';
+    }
+
+    const fullNotes = reason ? (notes ? notes + ' ' : '') + `[target not changed: ${reason}]` : notes;
+    activity.append({
+      activity_id: activityId,
+      operator_id: operator.operator_id,
+      account_id: acc.account_id,
+      target_id: t.target_id,
+      activity_type: STATUS_TO_ACTIVITY_TYPE[status],
+      activity_status: status === 'ERROR' ? 'ATTEMPTED' : 'COMPLETED',
+      created_at: clientTimeOrNow_(p.created_at, nowMs),
+      notes: fullNotes,
+    });
+    return { duplicate: false, targetUpdated, reason, target: publicTarget_(t), activity_id: activityId };
+  });
+}
+
+// ---------------------------------------------------------------- activity
+
+/**
+ * Stores operator-recorded activity (e.g. logged manually or while offline).
+ * Returns which records were accepted, which were duplicates, and which were
+ * rejected with a reason. Rejected records do not block the others.
+ */
+function apiSyncActivity_(operator, p) {
+  if (!Array.isArray(p.records) || p.records.length === 0) {
+    throw new ApiError('BAD_REQUEST', '"records" must be a non-empty list.');
+  }
+  if (p.records.length > MAX_SYNC_BATCH) {
+    throw new ApiError('BAD_REQUEST', `Send at most ${MAX_SYNC_BATCH} records at a time.`);
+  }
+  return withLock_(() => {
+    const nowMs = now_().getTime();
+    const accounts = new Table(SHEETS.ACCOUNTS);
+    const activity = new Table(SHEETS.ACTIVITY);
+    const targets = new Table(SHEETS.TARGETS);
+    const existing = {};
+    activity.rows().forEach((r) => { existing[r.activity_id] = true; });
+
+    const accepted = [];
+    const duplicates = [];
+    const rejected = [];
+    const toWrite = [];
+    p.records.forEach((rec) => {
+      const id = rec && typeof rec.activity_id === 'string' ? rec.activity_id : '';
+      try {
+        if (!rec || typeof rec !== 'object') throw new ApiError('BAD_REQUEST', 'Record must be an object.');
+        requireId_(rec.activity_id, 'activity_id');
+        if (existing[id]) { duplicates.push(id); return; }
+        const acc = requireOwnedAccount_(operator, rec.account_id, { table: accounts });
+        const type = requireEnum_(rec.activity_type, ACTIVITY_TYPES, 'activity_type');
+        const status = requireEnum_(rec.activity_status || 'RECORDED', ACTIVITY_STATUSES, 'activity_status');
+        const targetId = optionalId_(rec.target_id, 'target_id');
+        if (targetId && !targets.find((t) => t.target_id === targetId)) {
+          throw new ApiError('NOT_FOUND', 'Referenced target does not exist.');
+        }
+        let notes = sanitizeText_(rec.notes, 500);
+        if (rec.target_username !== undefined && rec.target_username !== '') {
+          const u = requireUsername_(rec.target_username, 'target_username');
+          notes = ('@' + u + (notes ? ' — ' + notes : '')).slice(0, 540);
+        }
+        existing[id] = true;
+        toWrite.push({
+          activity_id: id, operator_id: operator.operator_id, account_id: acc.account_id,
+          target_id: targetId, activity_type: type, activity_status: status,
+          created_at: clientTimeOrNow_(rec.created_at, nowMs), notes,
+        });
+        accepted.push(id);
+      } catch (err) {
+        if (!(err instanceof ApiError)) throw err;
+        rejected.push({ activity_id: id, code: err.code, message: err.message });
+      }
+    });
+    activity.appendMany(toWrite);
+    return { accepted, duplicates, rejected };
+  });
+}
+
+/** Everything the popup needs in one round trip. Read-only. */
+function apiGetState_(operator) {
+  const nowMs = now_().getTime();
+  const tz = Session.getScriptTimeZone() || 'Etc/UTC';
+  const today = Utilities.formatDate(new Date(nowMs), tz, 'yyyy-MM-dd');
+  const accounts = new Table(SHEETS.ACCOUNTS)
+    .filter((a) => a.operator_id === operator.operator_id && a.status !== 'REMOVED')
+    .map(publicAccount_);
+
+  const counts = {};
+  accounts.forEach((a) => { counts[a.account_id] = { follows: 0, skips: 0, attempted: 0, recorded: 0, total: 0 }; });
+  new Table(SHEETS.ACTIVITY).rows().forEach((r) => {
+    if (r.operator_id !== operator.operator_id || !counts[r.account_id]) return;
+    const t = parseTime_(r.created_at);
+    if (isNaN(t) || Utilities.formatDate(new Date(t), tz, 'yyyy-MM-dd') !== today) return;
+    const c = counts[r.account_id];
+    c.total++;
+    if (r.activity_type === 'FOLLOW' && r.activity_status !== 'ATTEMPTED') c.follows++;
+    if (r.activity_type === 'SKIP') c.skips++;
+    if (r.activity_status === 'ATTEMPTED') c.attempted++;
+    if (r.activity_status === 'RECORDED') c.recorded++;
+  });
+
+  const claim = new Table(SHEETS.TARGETS).find((t) => t.status === 'CLAIMED' && t.claimed_by === operator.operator_id && !isClaimExpired_(t, nowMs));
+  return {
+    operator: publicOperator_(operator),
+    accounts,
+    todayCounts: counts,
+    today,
+    timeZone: tz,
+    currentClaim: claim ? publicTarget_(claim) : null,
+    claimTtlMinutes: getConfig_().claimTtlMinutes,
+    serverTime: new Date(nowMs).toISOString(),
+  };
+}
+
+function apiListActivity_(operator, p) {
+  let accountId = '';
+  if (p.account_id) accountId = requireOwnedAccount_(operator, p.account_id).account_id;
+  let limit = parseInt(p.limit, 10);
+  if (!(limit >= 1 && limit <= 100)) limit = 30;
+  const targets = {};
+  new Table(SHEETS.TARGETS).rows().forEach((t) => { if (t.target_id) targets[t.target_id] = t.username; });
+  const rows = new Table(SHEETS.ACTIVITY)
+    .filter((r) => r.operator_id === operator.operator_id && (!accountId || r.account_id === accountId))
+    .sort((a, b) => (parseTime_(b.created_at) || 0) - (parseTime_(a.created_at) || 0))
+    .slice(0, limit)
+    .map((r) => Object.assign(publicActivity_(r), { target_username: targets[r.target_id] || '' }));
+  return { activity: rows };
+}
