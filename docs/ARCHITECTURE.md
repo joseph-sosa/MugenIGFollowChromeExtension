@@ -37,7 +37,7 @@
 { "action": "claimNext", "operatorId": "op_…", "token": "…", "requestId": "…", "payload": { … } }
 ```
 
-Response: `{ "ok": true, "data": … }` or `{ "ok": false, "error": { "code", "message" } }`.
+Response: `{ "ok": true, "data": …, "timing" }` or `{ "ok": false, "error": { "code", "message" }, "timing" }`. `timing` = `{ serverMs, lockWaitMs, upgradeMs, readMs: { <tab>: ms } }`, used to explain slow updates.
 
 | Action | Payload | Notes |
 | --- | --- | --- |
@@ -50,6 +50,7 @@ Response: `{ "ok": true, "data": … }` or `{ "ok": false, "error": { "code", "m
 | `releaseClaim` | `target_id` | Locked. Returns your claim to `PENDING`. |
 | `updateStatus` | `target_id`, `status`, `account_id`, `activity_id`, `notes?`, `created_at?` | Locked. Sets `FOLLOWED`/`SKIPPED`/`ERROR` and writes the activity row in one step. Idempotent on `activity_id`. If the claim was lost the activity is still recorded and the target left alone (`targetUpdated: false, reason`). |
 | `syncActivity` | `records[]` (≤50) | Locked. Manually recorded activity. Per-record `accepted` / `duplicates` / `rejected`. |
+| `sync` | `statusUpdates[]`, `records[]` (≤50 each) | What **Update now** and automatic updates use: target results, manual activity and fresh state in **one request and one lock**, each tab read once. Per-item `statusResults`; empty payload = plain refresh (no lock). |
 | `getState` | — | Operator, accounts, today's counts per account (script time zone), current claim. |
 | `listActivity` | `account_id?`, `limit?` | Newest first. |
 
@@ -100,6 +101,13 @@ completeTarget / recordManual
 - **Duplicate prevention:** every record gets a UUID `activity_id` when created; the server ignores ids it has seen. The outbox also refuses duplicate ids. All controller operations run through one queue, so a double click or an alarm firing mid-click can't send two requests.
 - **Service worker suspension / browser restart:** listeners are registered at top level; `onStartup` and every wake-up recreate alarms and resume syncing; the session and current target are restored from storage; `getState` re-adopts a claim the sheet says this operator holds.
 - **Alarms:** `mugen-sync` (every N minutes, default 5), `mugen-retry` (one-shot at the next back-off time), `mugen-heartbeat` (only while holding a target in an active session).
+
+## Update now
+
+- Nothing waiting to save → answers immediately and refreshes quietly in the background.
+- Otherwise one `sync` request. The popup waits at most **3 seconds** (`DEFAULTS.updateDeadlineMs`); if it's slower it shows *What happened* — what it was waiting for (another task by name, or Apps Script), the last reply's breakdown (lock wait, per-tab read time, upgrade time, network/start-up overhead) and the likely cause — and the request finishes in the background, replacing the banner with the final result.
+- `getView` and `backgroundSync` never wait in the task queue, so opening the popup is instant. Results of **I followed them**, **Log it** and **Retry** are saved locally and sent in the background, so those buttons don't wait for the network either.
+- If the Apps Script is older than the extension (`sync` unknown), updates pause with `SERVER_OUTDATED` and records are kept.
 
 ## Daily progress
 

@@ -27,3 +27,7 @@ body { width: 380px; min-height: 420px; }
 .check { display: flex; gap: 8px; align-items: flex-start; font-weight: 400; }
 .check input { width: auto; margin-top: 3px; }
 details summary { cursor: pointer; font-weight: 600; color: var(--brand); }
+.trace { margin-top: 6px; font-size: 12px; }
+.trace summary { color: inherit; font-weight: 600; }
+.trace ol { margin: 6px 0; padding-left: 18px; }
+.trace li { margin-bottom: 3px; }

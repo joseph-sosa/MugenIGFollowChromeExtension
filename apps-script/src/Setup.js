@@ -93,7 +93,12 @@ function ensureSchema_() {
   const nowMs = now_().getTime();
   if (nowMs - lastTry < 10 * 60 * 1000) return false;
   props.setProperty('SCHEMA_UPGRADE_TRIED_AT', String(nowMs));
-  setupSheets_();
+  const t0 = Date.now();
+  try {
+    setupSheets_();
+  } finally {
+    noteTiming_('upgrade', Date.now() - t0);
+  }
   return true;
 }
 

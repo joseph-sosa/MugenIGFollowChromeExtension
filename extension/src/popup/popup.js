@@ -26,24 +26,49 @@ async function act(type, data) {
   busy = false;
   document.body.style.cursor = '';
   if (res.view) view = res.view;
-  if (!res.ok) showError(res.error && res.error.message);
+  if (!res.ok) showError(res.error && res.error.message, res.error && res.error.trace, res.error && res.error.code);
   render();
   return res;
 }
 
 let errorText = null;
-function showError(text) {
+let errorTrace = null;
+let slowUpdatePending = false;
+function showError(text, trace, code) {
   errorText = text || 'Something went wrong.';
+  errorTrace = Array.isArray(trace) && trace.length ? trace : null;
+  slowUpdatePending = code === 'UPDATE_SLOW';
+}
+
+/** A slow update's "taking longer" banner is replaced by its final result. */
+function clearSlowBannerIfDone() {
+  if (slowUpdatePending && view && view.notice && /^Update (finished|failed)/.test(view.notice.text)) {
+    errorText = null;
+    errorTrace = null;
+    slowUpdatePending = false;
+  }
+}
+
+/** "Details" block for slow/failed updates, with a copy button for sharing. */
+function traceBlock(trace) {
+  if (!trace) return null;
+  const text = trace.join('\n');
+  return h('details', { class: 'trace' },
+    h('summary', {}, 'What happened'),
+    h('ol', {}, trace.map((line) => h('li', {}, line))),
+    h('button', { class: 'link small', onclick: async (e) => {
+      try { await navigator.clipboard.writeText(text); e.target.textContent = 'Copied'; } catch { e.target.textContent = 'Copy failed'; }
+    } }, 'Copy details'));
 }
 
 function renderNotice() {
   const box = clear($('notice'));
   const items = [];
-  if (errorText) items.push({ kind: 'error', text: errorText, close: () => { errorText = null; render(); } });
-  if (view && view.notice) items.push({ kind: view.notice.kind, text: view.notice.text, close: () => act('dismissNotice') });
+  if (errorText) items.push({ kind: 'error', text: errorText, trace: errorTrace, close: () => { errorText = null; errorTrace = null; render(); } });
+  if (view && view.notice) items.push({ kind: view.notice.kind, text: view.notice.text, trace: view.notice.trace, close: () => act('dismissNotice') });
   box.classList.toggle('hidden', !items.length);
   items.forEach((n) => box.append(h('div', { class: `banner ${n.kind}`, role: n.kind === 'error' ? 'alert' : 'status' },
-    h('div', { class: 'grow', text: n.text }),
+    h('div', { class: 'grow' }, h('div', { text: n.text }), traceBlock(n.trace)),
     h('button', { class: 'link small', onclick: n.close, 'aria-label': 'Dismiss' }, 'Dismiss'))));
 }
 
@@ -262,11 +287,31 @@ function renderSync() {
   let status;
   if (s.held) status = h('div', { style: 'color:var(--bad)' }, `Updates stopped: ${s.held.message}`);
   else if (s.lastError && s.pending) status = h('div', { style: 'color:var(--warn)' }, `Couldn\u2019t update \u2014 will retry automatically. (${s.lastError.message})`);
+  else if (justUpdated) status = h('div', { style: 'color:var(--ok)' }, 'Everything is up to date');
   else status = h('div', { class: 'muted' }, `Last updated ${timeAgo(s.lastSyncAt, view.now)}`);
   el.append(h('div', { class: 'row' },
     h('div', { class: 'grow' }, status,
       h('div', { class: 'muted' }, s.pending ? `${s.pending} record(s) waiting to save` : 'Everything is up to date', s.failed ? ` · ${s.failed} couldn\u2019t save` : '')),
-    h('button', { class: 'small', disabled: busy, onclick: () => act('syncNow') }, busy ? 'Working\u2026' : 'Update now')));
+    h('button', { class: 'small', disabled: busy, onclick: updateNow }, updating ? 'Updating\u2026' : 'Update now')));
+}
+
+let updating = false;
+let justUpdated = false;
+let justUpdatedTimer = null;
+async function updateNow() {
+  if (busy) return;
+  updating = true;
+  justUpdated = false;
+  errorText = null;
+  errorTrace = null;
+  const res = await act('syncNow');
+  updating = false;
+  if (res && res.ok) {
+    justUpdated = true;
+    clearTimeout(justUpdatedTimer);
+    justUpdatedTimer = setTimeout(() => { justUpdated = false; render(); }, 4000);
+  }
+  render();
 }
 
 // ----------------------------------------------------------------- render
@@ -279,6 +324,7 @@ function switchTab(tab) {
 
 function render() {
   if (!view) return;
+  clearSlowBannerIfDone();
   renderNotice();
   $('operator').textContent = view.operator ? `Operator: ${view.operator.operator_name}` : 'Not connected';
   $('setup').classList.toggle('hidden', view.configured);
@@ -313,9 +359,7 @@ setInterval(() => { if (view && !busy && !isEditing()) { view.now = Date.now(); 
   view = res.view || null;
   if (!res.ok) showError(res.error && res.error.message);
   render();
-  // Opening the popup is a good moment to catch up quietly.
-  if (view && view.configured && !view.sync.held) {
-    const r = await send('syncNow');
-    if (r.view && !busy) { view = r.view; render(); }
-  }
+  // Opening the popup is a good moment to catch up quietly. This returns at
+  // once; the view refreshes when the background update lands.
+  if (view && view.configured && !view.sync.held) send('backgroundSync');
 })();

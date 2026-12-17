@@ -21,10 +21,16 @@ export function isTransient(err) {
  *   - credentials: 'omit' — no Google (or any other) cookies are sent.
  *   - The access key goes in the request body, never in the URL.
  */
-export async function callApi({ fetchImpl, config, action, payload, timeoutMs = DEFAULTS.requestTimeoutMs, requestId }) {
+/**
+ * onMeta({ ms, timing }) receives the round-trip time and Apps Script's own
+ * timing breakdown (when it replied), for diagnosing slow updates.
+ */
+export async function callApi({ fetchImpl, config, action, payload, timeoutMs = DEFAULTS.requestTimeoutMs, requestId, onMeta }) {
   if (!config || !config.apiUrl || !config.operatorId || !config.token) {
     throw new ApiRequestError('NOT_CONFIGURED', 'This extension is not set up yet. Open Settings.');
   }
+  const started = Date.now();
+  const meta = (timing) => { if (onMeta) onMeta({ ms: Date.now() - started, timing: timing || null }); };
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   let res;
@@ -39,13 +45,15 @@ export async function callApi({ fetchImpl, config, action, payload, timeoutMs = 
       signal: controller.signal,
     });
   } catch (err) {
-    if (err && err.name === 'AbortError') throw new ApiRequestError('TIMEOUT', 'The server took too long to respond.');
+    meta();
+    if (err && err.name === 'AbortError') throw new ApiRequestError('TIMEOUT', `Google Apps Script didn't reply within ${Math.round(timeoutMs / 1000)} seconds.`);
     throw new ApiRequestError('NETWORK', 'Could not reach the server. Check your internet connection.');
   } finally {
     clearTimeout(timer);
   }
 
   if (!res.ok) {
+    meta();
     if (res.status >= 500 || res.status === 429) {
       throw new ApiRequestError('SERVER_UNAVAILABLE', 'Google Apps Script is unavailable right now.');
     }
@@ -61,6 +69,7 @@ export async function callApi({ fetchImpl, config, action, payload, timeoutMs = 
   } catch {
     body = null;
   }
+  meta(body && body.timing);
   if (!body || typeof body.ok !== 'boolean') {
     throw new ApiRequestError('DEPLOYMENT_ACCESS', 'The Web App returned a web page instead of data. Ask the project owner to set the deployment access to "Anyone".');
   }

@@ -6,6 +6,34 @@
  * preserved on every write.
  */
 
+// --------------------------------------------------------------- timing
+// Per-request timings returned to the extension, so a slow "Update now" can
+// say where the time went (waiting for the lock, reading a tab, upgrading).
+let TIMING_ = null;
+
+function startTiming_() {
+  TIMING_ = { startedAt: Date.now(), lockWaitMs: 0, readMs: {}, upgradeMs: 0 };
+}
+
+function noteTiming_(key, ms) {
+  if (!TIMING_) return;
+  if (key === 'lock') TIMING_.lockWaitMs += ms;
+  else if (key === 'upgrade') TIMING_.upgradeMs += ms;
+  else TIMING_.readMs[key] = (TIMING_.readMs[key] || 0) + ms;
+}
+
+function timingSummary_() {
+  if (!TIMING_) return null;
+  return { serverMs: Date.now() - TIMING_.startedAt, lockWaitMs: TIMING_.lockWaitMs, upgradeMs: TIMING_.upgradeMs, readMs: TIMING_.readMs };
+}
+
+/** One Table per tab per request, so a batch reads each tab only once. */
+function tableFrom_(ctx, name) {
+  ctx.tables = ctx.tables || {};
+  if (!ctx.tables[name]) ctx.tables[name] = new Table(name);
+  return ctx.tables[name];
+}
+
 function getSpreadsheet_() {
   const id = getConfig_().spreadsheetId;
   let ss = null;
@@ -49,8 +77,10 @@ class Table {
   /** All data rows as plain objects (cached for the life of this Table). */
   rows() {
     if (this.rows_) return this.rows_;
+    const t0 = Date.now();
     const last = this.sheet.getLastRow();
     const values = last < 2 ? [] : this.sheet.getRange(2, 1, last - 1, this.width).getValues();
+    noteTiming_(this.name, Date.now() - t0);
     this.rows_ = values.map((vals, i) => this.toObject_(vals, i + 2));
     return this.rows_;
   }
@@ -136,7 +166,10 @@ class Table {
 /** Runs fn while holding the script-wide lock, so writes never interleave. */
 function withLock_(fn) {
   const lock = LockService.getScriptLock();
-  if (!lock.tryLock(LOCK_WAIT_MS)) {
+  const t0 = Date.now();
+  const got = lock.tryLock(LOCK_WAIT_MS);
+  noteTiming_('lock', Date.now() - t0);
+  if (!got) {
     throw new ApiError('BUSY', 'The shared sheet is busy right now. Please try again in a moment.');
   }
   try {

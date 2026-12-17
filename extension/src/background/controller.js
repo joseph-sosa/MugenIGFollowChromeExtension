@@ -26,16 +26,29 @@ class UserError extends Error {
   }
 }
 
-export function createController({ store, callApi, alarms, now = () => Date.now(), uuid, setBadge = () => {} }) {
+export function createController({
+  store, callApi, alarms, now = () => Date.now(), uuid, setBadge = () => {},
+  clockNow = () => Date.now(), updateDeadlineMs = DEFAULTS.updateDeadlineMs,
+}) {
   let queue = Promise.resolve();
+  /** What is running right now (shown in slow-update traces). */
+  let running = null;
   /** Runs fn after every earlier operation has finished. */
-  function serialize(fn) {
-    const run = queue.then(fn, fn);
+  function serialize(fn, name = 'another task') {
+    const wrapped = async () => {
+      running = { name, startedAt: clockNow() };
+      try {
+        return await fn();
+      } finally {
+        running = null;
+      }
+    };
+    const run = queue.then(wrapped, wrapped);
     queue = run.catch(() => {});
     return run;
   }
 
-  const api = (config, action, payload) => callApi(config, action, payload);
+  const api = (config, action, payload, opts) => callApi(config, action, payload, opts);
 
   // ------------------------------------------------------------ helpers
 
@@ -172,92 +185,8 @@ export function createController({ store, callApi, alarms, now = () => Date.now(
 
   // ---------------------------------------------------------- sync core
 
-  /**
-   * Sends due outbox items. Stops early on network trouble (to avoid a chain
-   * of timeouts) or on a "hold" error that needs a person to fix settings.
-   */
-  async function flushOutbox(s, { force = false } = {}) {
-    if (!isConfigured(s.config) || !s.outbox.length) return { sent: 0 };
-    if (s.sync.held && !force) return { sent: 0, held: true };
-
-    let outbox = s.outbox.slice();
-    let failed = s.failed.slice();
-    let log = s.localLog.slice();
-    let held = null;
-    let lastError = null;
-    let sent = 0;
-    let stop = false;
-    const t = now();
-    const due = dueItems(outbox, t, force);
-
-    const succeed = (item, note) => {
-      outbox = outbox.filter((i) => i.id !== item.id);
-      log = updateLog(log, item.id, { sync: 'synced', error: null, note: note || null });
-      sent++;
-    };
-    const handleError = (item, err) => {
-      const kind = classifyError(err);
-      lastError = { code: err.code, message: err.message, at: new Date(t).toISOString() };
-      if (kind === 'hold') {
-        held = { code: err.code, message: err.message };
-        stop = true;
-      } else if (kind === 'fail') {
-        outbox = outbox.filter((i) => i.id !== item.id);
-        failed = [...failed, { ...item, lastError: { code: err.code, message: err.message } }];
-        log = updateLog(log, item.id, { sync: 'failed', error: err.message });
-      } else {
-        outbox = outbox.map((i) => (i.id === item.id ? withRetry(i, err, t) : i));
-        log = updateLog(log, item.id, { error: err.message });
-        if (isTransient(err)) stop = true;
-      }
-    };
-
-    // Target results first, one at a time (each moves a target row).
-    for (const item of due.filter((i) => i.kind === 'updateStatus')) {
-      if (stop) break;
-      try {
-        const r = await api(s.config, 'updateStatus', item.payload);
-        const note = r && r.targetUpdated === false && r.reason && !r.duplicate
-          ? (r.reason === 'CLAIM_LOST' ? 'Saved, but another operator had taken this target.' : 'Saved; target was already finished.')
-          : null;
-        succeed(item, note);
-      } catch (err) {
-        handleError(item, err);
-      }
-    }
-
-    // Manually recorded activity, in batches.
-    const activity = due.filter((i) => i.kind === 'activity');
-    for (let i = 0; i < activity.length && !stop; i += LIMITS.maxSyncBatch) {
-      const batch = activity.slice(i, i + LIMITS.maxSyncBatch);
-      try {
-        const r = await api(s.config, 'syncActivity', { records: batch.map((b) => b.payload) });
-        const ok = new Set([...(r.accepted || []), ...(r.duplicates || [])]);
-        const rejected = new Map((r.rejected || []).map((x) => [x.activity_id, x]));
-        for (const item of batch) {
-          if (ok.has(item.id)) succeed(item);
-          else if (rejected.has(item.id)) {
-            const x = rejected.get(item.id);
-            handleError(item, new ApiRequestError(x.code || 'BAD_REQUEST', x.message || 'Rejected by the server.'));
-          } else {
-            handleError(item, new ApiRequestError('INTERNAL', 'The server did not confirm this record.'));
-          }
-        }
-      } catch (err) {
-        for (const item of batch) handleError(item, err);
-      }
-    }
-
-    const sync = { ...s.sync, lastAttemptAt: new Date(t).toISOString(), held };
-    if (lastError) sync.lastError = lastError;
-    await commit(s, { outbox, failed, localLog: log, sync });
-    await scheduleRetry(s);
-    return { sent, held: !!held };
-  }
-
-  /** Pulls accounts, today's totals and any active claim from the sheet. */
-  async function refresh(s) {
-    const data = await api(s.config, 'getState', {});
+  /** Turns getState data into a storage patch (accounts, counts, claim). */
+  function statePatch(s, data) {
     const accounts = Array.isArray(data.accounts) ? data.accounts : [];
     let selectedAccountId = s.selectedAccountId;
     if (!accounts.some((a) => a.account_id === selectedAccountId)) {
@@ -272,7 +201,7 @@ export function createController({ store, callApi, alarms, now = () => Date.now(
     } else if (claim && currentTarget) {
       currentTarget = { ...currentTarget, claim_expires_at: claim.claim_expires_at };
     }
-    const patch = {
+    return {
       operator: data.operator || s.operator,
       accounts,
       selectedAccountId,
@@ -280,41 +209,207 @@ export function createController({ store, callApi, alarms, now = () => Date.now(
       claimTtlMinutes: data.claimTtlMinutes || s.claimTtlMinutes,
       serverCounts: { localDay: localDayKey(now()), serverDay: data.today || null, counts: data.todayCounts || {}, targetsLeft: data.targetsLeft || {} },
     };
-    await commit(s, patch);
   }
 
-  /** Full sync: send pending records, then refresh from the sheet. */
-  async function sync({ force = false } = {}) {
+  function timingRecord(meta) {
+    if (!meta || meta.ms === undefined) return null;
+    const t = meta.timing || {};
+    return {
+      at: new Date(now()).toISOString(),
+      roundTripMs: meta.ms,
+      serverMs: t.serverMs ?? null,
+      lockWaitMs: t.lockWaitMs ?? null,
+      upgradeMs: t.upgradeMs ?? null,
+      readMs: t.readMs || {},
+    };
+  }
+
+  /**
+   * One round trip to Apps Script ("sync" action): sends due outbox items and
+   * gets fresh state back. Records stay in the outbox until acknowledged; the
+   * server ignores activity ids it has already seen, so retrying is safe.
+   */
+  async function runSync({ force = false, timeoutMs = DEFAULTS.backgroundTimeoutMs } = {}) {
     const s = await store.getAll();
-    if (!isConfigured(s.config)) return s;
-    if (s.sync.held && !force) return s;
-    await flushOutbox(s, { force });
-    if (s.sync.held && !force) return s;
-    try {
-      await refresh(s);
-      await commit(s, { sync: { ...s.sync, lastSyncAt: new Date(now()).toISOString(), lastError: s.outbox.length ? s.sync.lastError : null, held: null } });
-    } catch (err) {
+    if (!isConfigured(s.config)) return { s, skipped: 'not_configured' };
+    if (s.sync.held && !force) return { s, skipped: 'held' };
+
+    const t = now();
+    const due = dueItems(s.outbox, t, force);
+    const statusItems = due.filter((i) => i.kind === 'updateStatus').slice(0, LIMITS.maxSyncBatch);
+    const activityItems = due.filter((i) => i.kind === 'activity').slice(0, LIMITS.maxSyncBatch);
+    let outbox = s.outbox.slice();
+    let failed = s.failed.slice();
+    let log = s.localLog.slice();
+    let held = null;
+    let lastError = null;
+    let sent = 0;
+
+    const succeed = (item, note) => {
+      outbox = outbox.filter((i) => i.id !== item.id);
+      log = updateLog(log, item.id, { sync: 'synced', error: null, note: note || null });
+      sent++;
+    };
+    const handleError = (item, err) => {
       const kind = classifyError(err);
+      if (kind === 'hold') return;
+      if (kind === 'fail') {
+        outbox = outbox.filter((i) => i.id !== item.id);
+        failed = [...failed, { ...item, lastError: { code: err.code, message: err.message } }];
+        log = updateLog(log, item.id, { sync: 'failed', error: err.message });
+      } else {
+        outbox = outbox.map((i) => (i.id === item.id ? withRetry(i, err, t) : i));
+        log = updateLog(log, item.id, { error: err.message });
+      }
+    };
+
+    let meta = {};
+    let data;
+    try {
+      data = await api(s.config, 'sync', {
+        statusUpdates: statusItems.map((i) => i.payload),
+        records: activityItems.map((i) => i.payload),
+      }, { timeoutMs, onMeta: (m) => { meta = m; } });
+    } catch (raw) {
+      const err = raw.code === 'BAD_REQUEST' && /unknown action/i.test(raw.message)
+        ? new ApiRequestError('SERVER_OUTDATED', 'The Apps Script is older than this extension. Ask the project owner to run "npm run deploy".')
+        : raw;
+      if (classifyError(err) === 'hold') held = { code: err.code, message: err.message };
+      [...statusItems, ...activityItems].forEach((item) => handleError(item, err));
+      lastError = { code: err.code, message: err.message, at: new Date(now()).toISOString() };
       await commit(s, {
-        sync: {
-          ...s.sync,
-          lastAttemptAt: new Date(now()).toISOString(),
-          lastError: { code: err.code, message: err.message, at: new Date(now()).toISOString() },
-          held: kind === 'hold' ? { code: err.code, message: err.message } : s.sync.held,
-        },
+        outbox, failed, localLog: log,
+        sync: { ...s.sync, lastAttemptAt: new Date(now()).toISOString(), lastError, held: held || (classifyError(err) === 'hold' ? held : s.sync.held), lastTiming: timingRecord(meta) || s.sync.lastTiming || null },
       });
-      if (force) throw err;
+      await scheduleRetry(s);
+      err.meta = meta;
+      throw err;
     }
-    return s;
+
+    const results = new Map((data.statusResults || []).map((r) => [r.activity_id, r]));
+    statusItems.forEach((item) => {
+      const r = results.get(item.id);
+      if (!r) return handleError(item, new ApiRequestError('INTERNAL', 'The server did not confirm this record.'));
+      if (!r.ok) return handleError(item, new ApiRequestError(r.error.code, r.error.message));
+      const note = r.targetUpdated === false && r.reason && !r.duplicate
+        ? (r.reason === 'CLAIM_LOST' ? 'Saved, but another operator had taken this target.' : 'Saved; target was already finished.')
+        : null;
+      succeed(item, note);
+    });
+    if (activityItems.length) {
+      const a = data.activity || {};
+      const ok = new Set([...(a.accepted || []), ...(a.duplicates || [])]);
+      const rejected = new Map((a.rejected || []).map((x) => [x.activity_id, x]));
+      activityItems.forEach((item) => {
+        if (ok.has(item.id)) succeed(item);
+        else if (rejected.has(item.id)) {
+          const x = rejected.get(item.id);
+          handleError(item, new ApiRequestError(x.code || 'BAD_REQUEST', x.message || 'Rejected by the server.'));
+        } else handleError(item, new ApiRequestError('INTERNAL', 'The server did not confirm this record.'));
+      });
+    }
+
+    const iso = new Date(now()).toISOString();
+    await commit(s, {
+      outbox, failed, localLog: log,
+      ...(data.state ? statePatch(s, data.state) : {}),
+      sync: { ...s.sync, lastAttemptAt: iso, lastSyncAt: iso, lastError: null, held: null, lastTiming: timingRecord(meta) || s.sync.lastTiming || null },
+    });
+    await scheduleRetry(s);
+    return { s, sent, meta };
   }
 
-  async function bestEffortSync(s) {
-    try {
-      await flushOutbox(s);
-      if (!s.sync.held && s.outbox.length === 0) await refresh(s);
-    } catch {
-      /* shown via sync status; the outbox keeps the record */
+  /** Queues a background update; never blocks the caller. */
+  function kickSync() {
+    serialize(() => runSync().catch(() => {}), 'automatic update');
+  }
+
+  // -------------------------------------------------- "Update now" (user)
+
+  const secs = (ms) => `${(Math.max(0, ms) / 1000).toFixed(1)} s`;
+
+  /** Plain-language explanation of where time went, for slow or failed updates. */
+  function buildTrace({ phase, startedAt, s0, err }) {
+    const lines = [];
+    const t = clockNow();
+    if (!phase.started) {
+      const w = phase.waitingFor;
+      lines.push(w
+        ? `Waiting for "${w.name}" to finish first (it started ${secs(t - w.startedAt)} ago). Update now runs right after it.`
+        : 'Waiting for an earlier task to finish first.');
+    } else {
+      const waited = phase.startedAt - startedAt;
+      if (waited > 200 && phase.waitingFor) lines.push(`Waited ${secs(waited)} for "${phase.waitingFor.name}" to finish first.`);
+      const what = phase.count ? `Sending ${phase.count} record(s) and refreshing from the sheet` : 'Refreshing from the sheet';
+      lines.push(err
+        ? `${what}: failed after ${secs(t - phase.startedAt)} — ${err.code}: ${err.message}`
+        : `${what}: no reply from Google Apps Script after ${secs(t - phase.startedAt)}.`);
     }
+    const last = (err && err.meta && err.meta.timing && timingRecord(err.meta)) || s0.sync.lastTiming;
+    if (last && last.serverMs !== null) {
+      const reads = Object.entries(last.readMs || {}).filter(([, ms]) => ms > 0);
+      const readTotal = reads.reduce((n, [, ms]) => n + ms, 0);
+      lines.push(`Last reply: ${secs(last.roundTripMs)} in total, ${secs(last.serverMs)} inside Apps Script — ${secs(last.lockWaitMs)} waiting for the sheet lock, ${secs(readTotal)} reading tabs${reads.length ? ` (${reads.map(([k, ms]) => `${k} ${secs(ms)}`).join(', ')})` : ''}${last.upgradeMs ? `, ${secs(last.upgradeMs)} upgrading the sheet` : ''}.`);
+      if (last.upgradeMs > 500) lines.push('Likely cause: the sheet was upgrading itself after a deploy. This happens once.');
+      if (last.lockWaitMs > 1000) lines.push('Likely cause: another request (the other operator, or the 15-minute cleanup) was using the sheet at the same time.');
+      if (readTotal > 1500) lines.push('Likely cause: the sheet is large, so reading it is slow. Archiving finished targets and old activity would help.');
+      if (last.roundTripMs - last.serverMs > 1500) lines.push('Likely cause: most of the time is spent reaching Google Apps Script (network, or Apps Script starting up after being idle), not in the sheet.');
+    } else {
+      lines.push('No timing from Google yet — this may be the first request since Apps Script was idle (it can take a few seconds to start).');
+    }
+    const pending = s0.outbox.length;
+    if (pending) lines.push(`${pending} record(s) are safe on this computer and will be sent automatically.`);
+    return lines;
+  }
+
+  async function userSync() {
+    const startedAt = clockNow();
+    const s0 = await store.getAll();
+    requireConfigured(s0);
+    if (!s0.outbox.length && !s0.sync.held && !running) {
+      // Nothing waiting to save: answer at once and refresh quietly behind the scenes.
+      kickSync();
+      return { state: s0, extra: { upToDate: true } };
+    }
+    const phase = { started: false, waitingFor: running ? { ...running } : null, count: 0 };
+    const work = serialize(async () => {
+      phase.started = true;
+      phase.startedAt = clockNow();
+      const cur = await store.getAll();
+      phase.count = dueItems(cur.outbox, now(), true).length;
+      return runSync({ force: true });
+    }, 'Update now');
+
+    let timer;
+    const outcome = await Promise.race([
+      work.then((r) => ({ done: true, r }), (e) => ({ done: true, e })),
+      new Promise((resolve) => { timer = setTimeout(() => resolve({ done: false }), updateDeadlineMs); }),
+    ]);
+    clearTimeout(timer);
+
+    if (outcome.done && !outcome.e) {
+      const fresh = await store.getAll();
+      return { state: fresh, extra: { upToDate: true, tookMs: clockNow() - startedAt } };
+    }
+    if (outcome.done) {
+      const err = new UserError(outcome.e.code || 'UPDATE_FAILED', `Couldn't update: ${outcome.e.message}`);
+      err.trace = buildTrace({ phase, startedAt, s0, err: outcome.e });
+      throw err;
+    }
+
+    // Slower than the deadline: answer now with the trace, finish in the background.
+    const trace = buildTrace({ phase, startedAt, s0 });
+    work.then(async () => {
+      const s = await store.getAll();
+      const last = s.sync.lastTiming;
+      const detail = last && last.serverMs !== null ? ` (Apps Script ${secs(last.serverMs)}, lock wait ${secs(last.lockWaitMs)})` : '';
+      await serialize(async () => commit(await store.getAll(), { notice: { kind: 'warning', text: `Update finished after ${secs(clockNow() - startedAt)}${detail}. Everything is saved.`, trace } }));
+    }, async (e) => {
+      await serialize(async () => commit(await store.getAll(), { notice: { kind: 'error', text: `Update failed after ${secs(clockNow() - startedAt)}: ${e.message}`, trace: buildTrace({ phase, startedAt, s0, err: e }) } }));
+    });
+    const err = new UserError('UPDATE_SLOW', `Update is taking longer than ${secs(updateDeadlineMs)} — it will keep going in the background.`);
+    err.trace = trace;
+    throw err;
   }
 
   // ------------------------------------------------------------ actions
@@ -347,12 +442,12 @@ export function createController({ store, callApi, alarms, now = () => Date.now(
         if (s.outbox.length) patch.notice = { kind: 'warning', text: `Connected as ${pinged.operator.operator_name}. ${s.outbox.length} unsaved record(s) from the previous operator were kept and will be retried.` };
       }
       await commit(s, patch);
-      await bestEffortSync(s);
+      kickSync();
       return s;
     },
 
     async syncNow() {
-      return sync({ force: true });
+      return userSync();
     },
 
     async dismissNotice() {
@@ -476,7 +571,7 @@ export function createController({ store, callApi, alarms, now = () => Date.now(
           created_at: iso,
         })),
       });
-      await bestEffortSync(s);
+      kickSync();
       return s;
     },
 
@@ -531,7 +626,7 @@ export function createController({ store, callApi, alarms, now = () => Date.now(
           created_at: iso,
         })),
       });
-      await bestEffortSync(s);
+      kickSync();
       return s;
     },
 
@@ -544,7 +639,7 @@ export function createController({ store, callApi, alarms, now = () => Date.now(
         outbox: enqueue(s.outbox, { ...item, attempts: 0, nextAttemptAt: now(), lastError: null }),
         localLog: updateLog(s.localLog, id, { sync: 'pending', error: null }),
       });
-      await bestEffortSync(s);
+      kickSync();
       return s;
     },
 
@@ -579,7 +674,7 @@ export function createController({ store, callApi, alarms, now = () => Date.now(
       return;
     }
     try {
-      const r = await api(s.config, 'heartbeat', { target_id: s.currentTarget.target_id });
+      const r = await api(s.config, 'heartbeat', { target_id: s.currentTarget.target_id }, { timeoutMs: DEFAULTS.heartbeatTimeoutMs });
       await commit(s, { currentTarget: { ...s.currentTarget, claim_expires_at: r.target.claim_expires_at, lastHeartbeatAt: new Date(now()).toISOString() } });
     } catch (err) {
       if (err.code === 'CLAIM_LOST' || err.code === 'NOT_FOUND') {
@@ -592,28 +687,59 @@ export function createController({ store, callApi, alarms, now = () => Date.now(
 
   // ------------------------------------------------------------- public
 
+  /** Friendly names for traces ("Waiting for … to finish first"). */
+  const TASK_NAMES = {
+    saveSettings: 'saving settings', addAccount: 'adding an account', setAccountStatus: 'changing an account',
+    selectAccount: 'switching accounts', startSession: 'starting the session', pauseSession: 'pausing the session',
+    claimNext: 'getting the next target', completeTarget: 'saving a result', releaseTarget: 'giving a target back',
+    recordManual: 'logging activity', retryFailed: 'retrying a record', dismissFailed: 'dismissing a record',
+    getHistory: 'loading history', dismissNotice: 'closing a message',
+  };
+
+  function respond(state, extra) {
+    return { ok: true, view: buildView(state), data: extra || null };
+  }
+
+  async function respondError(err) {
+    const s = await store.getAll();
+    return {
+      ok: false,
+      error: { code: err.code || 'INTERNAL', message: err.message || 'Something went wrong.', fields: err.fields, trace: err.trace },
+      view: buildView(s),
+    };
+  }
+
+  async function runAction(fn, msg) {
+    try {
+      const result = await fn(msg);
+      const state = result && result.state ? result.state : result || (await store.getAll());
+      return respond(state, result && result.extra ? result.extra : null);
+    } catch (err) {
+      return respondError(err);
+    }
+  }
+
   return {
     /** Handles a popup/options message. Returns { ok, view, data } or { ok:false, error, view }. */
     handleMessage(msg) {
-      return serialize(async () => {
-        const fn = msg && Object.prototype.hasOwnProperty.call(actions, msg.type) ? actions[msg.type] : null;
-        if (!fn) return { ok: false, error: { code: 'BAD_REQUEST', message: 'Unknown request.' } };
-        try {
-          const result = await fn(msg);
-          const state = result && result.state ? result.state : result || (await store.getAll());
-          return { ok: true, view: buildView(state), data: result && result.extra ? result.extra : null };
-        } catch (err) {
-          const s = await store.getAll();
-          return { ok: false, error: { code: err.code || 'INTERNAL', message: err.message || 'Something went wrong.', fields: err.fields }, view: buildView(s) };
-        }
-      });
+      const type = msg && msg.type;
+      // Read-only and update requests never wait in the queue: the popup
+      // opens instantly, and "Update now" enforces its own time limit.
+      if (type === 'getView') return store.getAll().then((s) => respond(s));
+      if (type === 'syncNow') return runAction(userSync, msg);
+      if (type === 'backgroundSync') {
+        kickSync();
+        return store.getAll().then((s) => respond(s));
+      }
+      const fn = type && Object.prototype.hasOwnProperty.call(actions, type) ? actions[type] : null;
+      if (!fn) return Promise.resolve({ ok: false, error: { code: 'BAD_REQUEST', message: 'Unknown request.' } });
+      return serialize(() => runAction(fn, msg), TASK_NAMES[type] || type);
     },
 
     handleAlarm(name) {
-      return serialize(async () => {
-        if (name === ALARMS.SYNC || name === ALARMS.RETRY) await sync();
-        else if (name === ALARMS.HEARTBEAT) await heartbeatTick();
-      });
+      if (name === ALARMS.SYNC || name === ALARMS.RETRY) return serialize(() => runSync().catch(() => {}), 'automatic update');
+      if (name === ALARMS.HEARTBEAT) return serialize(() => heartbeatTick(), 'keeping your target held');
+      return Promise.resolve();
     },
 
     /** Called on install, browser start-up and service worker wake-up. */
@@ -623,11 +749,16 @@ export function createController({ store, callApi, alarms, now = () => Date.now(
         await ensureAlarms(s);
         await updateBadge(s);
         await scheduleRetry(s);
-      });
+      }, 'starting up');
     },
 
     startupSync() {
-      return serialize(() => sync());
+      return serialize(() => runSync().catch(() => {}), 'automatic update');
+    },
+
+    /** Resolves when every queued task has finished (used by tests). */
+    whenIdle() {
+      return queue.then(() => queue);
     },
   };
 }

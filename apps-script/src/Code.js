@@ -21,11 +21,13 @@ function actions_() {
     syncActivity: apiSyncActivity_,
     getState: apiGetState_,
     listActivity: apiListActivity_,
+    sync: apiSync_,
   };
 }
 
 function doPost(e) {
   let requestId = '';
+  startTiming_();
   try {
     const body = e && e.postData && e.postData.contents;
     if (!body) throw new ApiError('BAD_REQUEST', 'Empty request.');
@@ -38,7 +40,8 @@ function doPost(e) {
     }
     if (!req || typeof req !== 'object' || Array.isArray(req)) throw new ApiError('BAD_REQUEST', 'Request must be a JSON object.');
     requestId = typeof req.requestId === 'string' ? req.requestId.slice(0, 64) : '';
-    return jsonOutput_({ ok: true, data: handleRequest_(req), requestId, apiVersion: API_VERSION });
+    const data = handleRequest_(req);
+    return jsonOutput_({ ok: true, data, requestId, apiVersion: API_VERSION, timing: timingSummary_() });
   } catch (err) {
     const known = err instanceof ApiError;
     if (!known) console.error(err && err.stack ? err.stack : err);
@@ -50,6 +53,7 @@ function doPost(e) {
       },
       requestId,
       apiVersion: API_VERSION,
+      timing: timingSummary_(),
     });
   }
 }

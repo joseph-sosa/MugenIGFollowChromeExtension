@@ -8,12 +8,14 @@ import { callApi } from '../lib/api-client.js';
 
 const controller = createController({
   store: createStore(chrome.storage.local),
-  callApi: (config, action, payload) => callApi({
+  callApi: (config, action, payload, opts = {}) => callApi({
     fetchImpl: (...args) => fetch(...args),
     config,
     action,
     payload,
     requestId: crypto.randomUUID(),
+    timeoutMs: opts.timeoutMs,
+    onMeta: opts.onMeta,
   }),
   alarms: {
     get: (name) => chrome.alarms.get(name),

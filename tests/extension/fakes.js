@@ -27,9 +27,10 @@ export function fakeAlarms() {
 
 /** Network switch + call counter around the harness. */
 export function bridge(h) {
-  const net = { online: true, calls: [] };
+  const net = { online: true, calls: [], log: [] };
   const callApi = async (config, action, payload) => {
     net.calls.push(action);
+    net.log.push({ action, payload });
     if (!net.online) throw new ApiRequestError('NETWORK', 'Could not reach the server.');
     await new Promise((r) => setImmediate(r)); // behave asynchronously like fetch
     const res = h.post({ action, operatorId: config.operatorId, token: config.token, payload: payload || {} });
@@ -39,7 +40,7 @@ export function bridge(h) {
   return { net, callApi };
 }
 
-export function makeController({ area, callApi, clock }) {
+export function makeController({ area, callApi, clock, ...extra }) {
   const alarms = fakeAlarms();
   const badge = { last: null };
   const controller = createController({
@@ -49,8 +50,17 @@ export function makeController({ area, callApi, clock }) {
     now: () => clock.now,
     uuid: () => crypto.randomUUID(),
     setBadge: async (b) => { badge.last = b; },
+    ...extra,
   });
   return { controller, alarms, badge };
 }
 
 export const API_URL = 'https://script.google.com/macros/s/AKfycbxTESTTESTTESTTESTTEST123/exec';
+
+/** Sends a message, waits for any background update it started, returns the fresh view. */
+export async function settle(c, msg) {
+  const r = await c.handleMessage(msg);
+  await c.whenIdle();
+  const v = await c.handleMessage({ type: 'getView' });
+  return { ...r, view: v.view };
+}

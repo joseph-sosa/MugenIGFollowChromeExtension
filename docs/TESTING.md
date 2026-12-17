@@ -27,6 +27,7 @@ Use two Chrome profiles (Operator A and B) with the extension loaded unpacked an
 | 10 | Add `@Some.User` and `https://instagram.com/some.user` | Second shows "already in your list". |
 | 11 | Put `=1+1` in a manual note | Stored as `'=1+1` (text, not a formula). |
 | 12 | Menu → **Import usernames from CSV…** with a file whose first row is `login` | `login` is not imported; preview counts match the file; importing again adds 0. Imported accounts appear in that operator's extension after **Update now**. |
+| 11b | Click **Update now** with nothing waiting | Button returns at once ("Everything is up to date"). With records waiting and a slow sheet: answer within ~3 s; if slower, *What happened* lists the cause, and the banner is replaced when it finishes. |
 | 12a | Import a CSV into **Targets** with 2 operators × 3 accounts | Preview lists each account's share; after import `assigned_account`/`assigned_operator` are filled and each account only gets its own targets. Pause one account → its pending targets move to the others. |
 | 12c | Look at the tabs | Names (not ids) in `operator`, `account`, `target`, `claimed_by`; id columns hidden. Rename an operator → every tab updates. |
 | 12b | Follow a target on account 1, switch to account 2 | "Recently followed on @account2" doesn't list account 1's follow; switching back shows it again. |

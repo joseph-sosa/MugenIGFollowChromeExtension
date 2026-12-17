@@ -439,3 +439,48 @@ describe('checkTargets_', () => {
     assert.match(rows[0].target_id, /^tgt_/);
   });
 });
+
+describe('one-trip sync endpoint', () => {
+  test('applies target results and activity in one lock and returns fresh state and timing', () => {
+    const { h, alex, accA } = setup();
+    h.addTargets(['target_one', 'target_two']);
+    const t = alex('claimNext', { account_id: accA.account_id }).data.target;
+    const locksBefore = h.lockState.acquired;
+    const res = h.post({
+      action: 'sync', operatorId: h.rows('Operators')[0].operator_id, token: undefined,
+    });
+    assert.equal(res.ok, false); // no token: rejected
+    const r = alex('sync', {
+      statusUpdates: [
+        { target_id: t.target_id, status: 'FOLLOWED', account_id: accA.account_id, activity_id: 's-0000001' },
+        { target_id: 'tgt_doesnotexist00', status: 'FOLLOWED', account_id: accA.account_id, activity_id: 's-0000002' },
+      ],
+      records: [{ activity_id: 's-0000003', account_id: accA.account_id, activity_type: 'OTHER' }],
+    });
+    assert.equal(r.ok, true, JSON.stringify(r.error));
+    assert.equal(h.lockState.acquired - locksBefore, 1, 'one lock for the whole batch');
+    assert.deepEqual(r.data.statusResults.map((x) => x.ok), [true, false]);
+    assert.equal(r.data.statusResults[1].error.code, 'NOT_FOUND');
+    assert.deepEqual(r.data.activity.accepted, ['s-0000003']);
+    assert.equal(r.data.state.todayCounts[accA.account_id].follows, 1);
+    const env = h.post({ action: 'sync', operatorId: h.rows('Operators')[0].operator_id, token: 'x'.repeat(64) });
+    assert.ok('timing' in env);
+  });
+
+  test('an empty sync is a plain refresh and takes no lock', () => {
+    const { h, alex } = setup();
+    const before = h.lockState.acquired;
+    const r = alex('sync', {});
+    assert.equal(r.ok, true);
+    assert.ok(r.data.state.accounts.length);
+    assert.equal(h.lockState.acquired, before);
+  });
+
+  test('responses include a timing breakdown', () => {
+    const { h, a } = setup();
+    const res = h.post({ action: 'sync', operatorId: a.operator_id, token: a.token, payload: {} });
+    assert.equal(typeof res.timing.serverMs, 'number');
+    assert.equal(typeof res.timing.lockWaitMs, 'number');
+    assert.ok(res.timing.readMs.InstagramAccounts >= 0);
+  });
+});

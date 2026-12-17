@@ -1,7 +1,7 @@
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHarness } from '../apps-script/harness.js';
-import { bridge, fakeStorageArea, makeController, API_URL } from './fakes.js';
+import { bridge, fakeStorageArea, makeController, settle, API_URL } from './fakes.js';
 import { ALARMS } from '../../extension/src/lib/constants.js';
 
 /** One sheet, one operator profile, connected and with one account. */
@@ -15,9 +15,9 @@ async function ready({ targets = ['alpha', 'bravo', 'charlie'] } = {}) {
   const parts = makeController({ area, callApi, clock: h.clock });
   const c = parts.controller;
   const settings = { apiUrl: API_URL, operatorId: op.operator_id, token: op.token, dailyGoal: 10 };
-  let r = await c.handleMessage({ type: 'saveSettings', settings });
+  let r = await settle(c, { type: 'saveSettings', settings });
   assert.equal(r.ok, true, JSON.stringify(r.error));
-  r = await c.handleMessage({ type: 'addAccount', username: '@mugen.alex' });
+  r = await settle(c, { type: 'addAccount', username: '@mugen.alex' });
   assert.equal(r.ok, true);
   return { h, op, net, callApi, area, c, ...parts, settings };
 }
@@ -68,17 +68,17 @@ describe('target workflow', () => {
 
   test('"Recently followed" shows only the selected account\u2019s follows', async () => {
     const { c } = await ready();
-    const view = (await c.handleMessage({ type: 'addAccount', username: 'second.acct' })).view;
+    const view = (await settle(c, { type: 'addAccount', username: 'second.acct' })).view;
     const first = view.accounts.find((a) => a.username === 'mugen.alex').account_id;
     const second = view.accounts.find((a) => a.username === 'second.acct').account_id;
 
     await c.handleMessage({ type: 'selectAccount', accountId: first });
     await c.handleMessage({ type: 'startSession' });
     await c.handleMessage({ type: 'claimNext' });
-    await c.handleMessage({ type: 'completeTarget', status: 'FOLLOWED' }); // alpha, on account 1
+    await settle(c, { type: 'completeTarget', status: 'FOLLOWED' }); // alpha, on account 1
     await c.handleMessage({ type: 'claimNext' });
-    await c.handleMessage({ type: 'completeTarget', status: 'SKIPPED' }); // bravo skipped: not a follow
-    await c.handleMessage({ type: 'recordManual', activityType: 'FOLLOW', targetUsername: 'walk_in' });
+    await settle(c, { type: 'completeTarget', status: 'SKIPPED' }); // bravo skipped: not a follow
+    await settle(c, { type: 'recordManual', activityType: 'FOLLOW', targetUsername: 'walk_in' });
 
     let r = await c.handleMessage({ type: 'getView' });
     assert.deepEqual(r.view.recentFollows.map((e) => e.target_username), ['walk_in', 'alpha']);
@@ -86,7 +86,7 @@ describe('target workflow', () => {
     r = await c.handleMessage({ type: 'selectAccount', accountId: second });
     assert.deepEqual(r.view.recentFollows, [], 'account 2 must not see account 1\u2019s follows');
     await c.handleMessage({ type: 'claimNext' });
-    r = await c.handleMessage({ type: 'completeTarget', status: 'FOLLOWED' }); // charlie, on account 2
+    r = await settle(c, { type: 'completeTarget', status: 'FOLLOWED' }); // charlie, on account 2
     assert.deepEqual(r.view.recentFollows.map((e) => e.target_username), ['charlie']);
 
     r = await c.handleMessage({ type: 'selectAccount', accountId: first });
@@ -99,7 +99,7 @@ describe('target workflow', () => {
     let r = await c.handleMessage({ type: 'claimNext' });
     assert.equal(r.view.currentTarget.username, 'alpha');
     assert.ok(alarms.map.has(ALARMS.HEARTBEAT), 'heartbeat runs while a target is held');
-    r = await c.handleMessage({ type: 'completeTarget', status: 'FOLLOWED' });
+    r = await settle(c, { type: 'completeTarget', status: 'FOLLOWED' });
     assert.equal(r.ok, true);
     assert.equal(r.view.currentTarget, null);
     assert.equal(r.view.sync.pending, 0);
@@ -123,8 +123,8 @@ describe('target workflow', () => {
     const one = await ready();
     const op2 = one.h.g.addOperator_('Bri');
     const { controller: c2 } = makeController({ area: fakeStorageArea(), callApi: one.callApi, clock: one.h.clock });
-    await c2.handleMessage({ type: 'saveSettings', settings: { apiUrl: API_URL, operatorId: op2.operator_id, token: op2.token } });
-    await c2.handleMessage({ type: 'addAccount', username: 'mugen_bri' });
+    await settle(c2, { type: 'saveSettings', settings: { apiUrl: API_URL, operatorId: op2.operator_id, token: op2.token } });
+    await settle(c2, { type: 'addAccount', username: 'mugen_bri' });
     await one.c.handleMessage({ type: 'startSession' });
     await c2.handleMessage({ type: 'startSession' });
     const [a, b] = await Promise.all([one.c.handleMessage({ type: 'claimNext' }), c2.handleMessage({ type: 'claimNext' })]);
@@ -142,7 +142,7 @@ describe('target workflow', () => {
 
   test('cannot switch accounts while holding a target', async () => {
     const { c } = await ready();
-    const second = await c.handleMessage({ type: 'addAccount', username: 'second.acct' });
+    const second = await settle(c, { type: 'addAccount', username: 'second.acct' });
     const otherId = second.view.accounts.find((a) => a.username === 'second.acct').account_id;
     await c.handleMessage({ type: 'startSession' });
     await c.handleMessage({ type: 'claimNext' });
@@ -179,13 +179,13 @@ describe('reliability', () => {
     await c.handleMessage({ type: 'startSession' });
     await c.handleMessage({ type: 'claimNext' });
     net.online = false;
-    let r = await c.handleMessage({ type: 'completeTarget', status: 'FOLLOWED' });
+    let r = await settle(c, { type: 'completeTarget', status: 'FOLLOWED' });
     assert.equal(r.ok, true);
     assert.equal(r.view.sync.pending, 1);
     assert.equal(r.view.recentFollows[0].sync, 'pending');
     assert.equal(r.view.selectedAccount.today.follows, 1, 'pending work still counts toward today');
     assert.equal(r.view.selectedAccount.today.pendingFollows, 1);
-    r = await c.handleMessage({ type: 'recordManual', activityType: 'FOLLOW', targetUsername: 'walkin', notes: 'met at event' });
+    r = await settle(c, { type: 'recordManual', activityType: 'FOLLOW', targetUsername: 'walkin', notes: 'met at event' });
     assert.equal(r.view.sync.pending, 2);
     assert.equal(h.rows('ActivityLog').length, 0);
 
@@ -216,15 +216,15 @@ describe('reliability', () => {
     let sentOnce = false;
     const crashing = async (config, action, payload) => {
       const out = await callApi(config, action, payload);
-      if (action === 'updateStatus' && !sentOnce) { sentOnce = true; throw Object.assign(new Error('Worker stopped'), { code: 'NETWORK' }); }
+      if (action === 'sync' && payload.statusUpdates.length && !sentOnce) { sentOnce = true; throw Object.assign(new Error('Worker stopped'), { code: 'NETWORK' }); }
       return out;
     };
     const { controller: cc } = makeController({ area, callApi: crashing, clock: h.clock });
-    await cc.handleMessage({ type: 'completeTarget', status: 'FOLLOWED' });
+    await settle(cc, { type: 'completeTarget', status: 'FOLLOWED' });
     assert.equal((await cc.handleMessage({ type: 'getView' })).view.sync.pending, 1);
     assert.equal(h.rows('ActivityLog').length, 1);
     h.advanceMinutes(2);
-    await cc.handleMessage({ type: 'syncNow' });
+    await settle(cc, { type: 'syncNow' });
     assert.equal((await cc.handleMessage({ type: 'getView' })).view.sync.pending, 0);
     assert.equal(h.rows('ActivityLog').length, 1, 'server de-duplicated by activity_id');
   });
@@ -232,8 +232,8 @@ describe('reliability', () => {
   test('backs off between retries while offline', async () => {
     const { h, net, c } = await ready();
     net.online = false;
-    await c.handleMessage({ type: 'recordManual', activityType: 'OTHER' });
-    const sends = () => net.calls.filter((a) => a === 'syncActivity').length;
+    await settle(c, { type: 'recordManual', activityType: 'OTHER' });
+    const sends = () => net.log.filter((x) => x.action === 'sync' && x.payload.records.length).length;
     const before = sends();
     await c.handleAlarm(ALARMS.SYNC); // not due yet (30 s backoff)
     assert.equal(sends(), before);
@@ -245,7 +245,7 @@ describe('reliability', () => {
   test('a revoked key stops syncing until settings are fixed, without losing records', async () => {
     const { h, op, net, c, settings, badge } = await ready();
     h.g.revokeOperatorToken_(op.operator_id);
-    let r = await c.handleMessage({ type: 'recordManual', activityType: 'FOLLOW' });
+    let r = await settle(c, { type: 'recordManual', activityType: 'FOLLOW' });
     assert.equal(r.view.sync.held.code, 'UNAUTHORIZED');
     assert.equal(r.view.sync.pending, 1);
     assert.equal(badge.last.text, '!');
@@ -255,7 +255,7 @@ describe('reliability', () => {
     assert.equal(net.calls.length, before, 'no requests while held');
     // Owner issues a new key; operator saves it.
     const token = h.g.issueOperatorToken_(op.operator_id);
-    r = await c.handleMessage({ type: 'saveSettings', settings: { ...settings, token } });
+    r = await settle(c, { type: 'saveSettings', settings: { ...settings, token } });
     assert.equal(r.ok, true);
     assert.equal(r.view.sync.held, null);
     assert.equal(r.view.sync.pending, 0);
@@ -268,7 +268,7 @@ describe('reliability', () => {
     // Remove the account in the sheet behind the extension's back.
     const s = h.sheet('InstagramAccounts');
     s.data[1][s.data[0].indexOf('status')] = 'REMOVED';
-    let r = await c.handleMessage({ type: 'recordManual', activityType: 'FOLLOW', accountId: accId });
+    let r = await settle(c, { type: 'recordManual', activityType: 'FOLLOW', accountId: accId });
     assert.equal(r.view.sync.failed, 1);
     assert.equal(r.view.sync.pending, 0);
     r = await c.handleMessage({ type: 'dismissFailed', id: r.view.failed[0].id });
@@ -289,9 +289,9 @@ describe('reliability', () => {
 
   test('history shows unsynced local items and synced server items', async () => {
     const { net, c } = await ready();
-    await c.handleMessage({ type: 'recordManual', activityType: 'FOLLOW', targetUsername: 'synced_one' });
+    await settle(c, { type: 'recordManual', activityType: 'FOLLOW', targetUsername: 'synced_one' });
     net.online = false;
-    await c.handleMessage({ type: 'recordManual', activityType: 'FOLLOW', targetUsername: 'waiting_one' });
+    await settle(c, { type: 'recordManual', activityType: 'FOLLOW', targetUsername: 'waiting_one' });
     net.online = true;
     const r = await c.handleMessage({ type: 'getHistory' });
     assert.equal(r.data.history.local.length, 1);

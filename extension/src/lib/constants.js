@@ -9,7 +9,11 @@ export const ALARMS = {
 export const DEFAULTS = {
   dailyGoal: 20,
   syncIntervalMinutes: 5,
-  requestTimeoutMs: 20000,
+  requestTimeoutMs: 15000,
+  backgroundTimeoutMs: 15000,
+  heartbeatTimeoutMs: 10000,
+  /** "Update now" answers within this time; slower work continues in the background. */
+  updateDeadlineMs: 3000,
   claimTtlMinutes: 15,
 };
 
@@ -42,6 +46,6 @@ export function defaultState() {
 }
 
 /** Error codes that mean "a person needs to fix settings"; stop retrying until they do. */
-export const HOLD_CODES = ['UNAUTHORIZED', 'FORBIDDEN', 'NOT_CONFIGURED', 'DEPLOYMENT_ACCESS', 'HTTP_401', 'HTTP_403', 'HTTP_404'];
+export const HOLD_CODES = ['SERVER_OUTDATED', 'UNAUTHORIZED', 'FORBIDDEN', 'NOT_CONFIGURED', 'DEPLOYMENT_ACCESS', 'HTTP_401', 'HTTP_403', 'HTTP_404'];
 /** Error codes that mean "this record will never be accepted as-is". */
 export const FAIL_CODES = ['BAD_REQUEST', 'NOT_FOUND', 'CONFLICT'];

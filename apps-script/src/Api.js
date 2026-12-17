@@ -236,20 +236,25 @@ function apiReleaseClaim_(operator, p) {
  * row only changes when the caller still holds the claim or nobody does.
  */
 function apiUpdateStatus_(operator, p) {
+  return withLock_(() => updateStatusCore_(operator, p, {}));
+}
+
+/** One target result. Caller holds the lock; ctx shares tables across a batch. */
+function updateStatusCore_(operator, p, ctx) {
   const targetId = requireId_(p.target_id, 'target_id');
   const status = requireEnum_(p.status, FINAL_TARGET_STATUSES, 'status');
   const activityId = requireId_(p.activity_id, 'activity_id');
   const notes = sanitizeText_(p.notes, 500);
-  return withLock_(() => {
+  {
     const nowMs = now_().getTime();
     const iso = new Date(nowMs).toISOString();
-    const accounts = new Table(SHEETS.ACCOUNTS);
+    const accounts = tableFrom_(ctx, SHEETS.ACCOUNTS);
     const acc = requireOwnedAccount_(operator, p.account_id, { table: accounts });
-    const activity = new Table(SHEETS.ACTIVITY);
+    const activity = tableFrom_(ctx, SHEETS.ACTIVITY);
     if (activity.find((r) => r.activity_id === activityId)) {
       return { duplicate: true, targetUpdated: false, activity_id: activityId };
     }
-    const targets = new Table(SHEETS.TARGETS);
+    const targets = tableFrom_(ctx, SHEETS.TARGETS);
     const t = targets.find((r) => r.target_id === targetId);
     if (!t) throw new ApiError('NOT_FOUND', 'That target no longer exists in the sheet.');
 
@@ -285,7 +290,7 @@ function apiUpdateStatus_(operator, p) {
       notes: fullNotes,
     });
     return { duplicate: false, targetUpdated, reason, target: publicTarget_(t), activity_id: activityId };
-  });
+  }
 }
 
 // ---------------------------------------------------------------- activity
@@ -302,11 +307,17 @@ function apiSyncActivity_(operator, p) {
   if (p.records.length > MAX_SYNC_BATCH) {
     throw new ApiError('BAD_REQUEST', `Send at most ${MAX_SYNC_BATCH} records at a time.`);
   }
-  return withLock_(() => {
+  return withLock_(() => syncActivityCore_(operator, p.records, {}));
+}
+
+/** Stores activity records. Caller holds the lock. */
+function syncActivityCore_(operator, records, ctx) {
+  {
+    const p = { records };
     const nowMs = now_().getTime();
-    const accounts = new Table(SHEETS.ACCOUNTS);
-    const activity = new Table(SHEETS.ACTIVITY);
-    const targets = new Table(SHEETS.TARGETS);
+    const accounts = tableFrom_(ctx, SHEETS.ACCOUNTS);
+    const activity = tableFrom_(ctx, SHEETS.ACTIVITY);
+    const targets = tableFrom_(ctx, SHEETS.TARGETS);
     const existing = {};
     activity.rows().forEach((r) => { existing[r.activity_id] = true; });
 
@@ -348,21 +359,25 @@ function apiSyncActivity_(operator, p) {
     });
     activity.appendMany(toWrite);
     return { accepted, duplicates, rejected };
-  });
+  }
 }
 
 /** Everything the popup needs in one round trip. Read-only. */
 function apiGetState_(operator) {
+  return getStateCore_(operator, {});
+}
+
+function getStateCore_(operator, ctx) {
   const nowMs = now_().getTime();
   const tz = Session.getScriptTimeZone() || 'Etc/UTC';
   const today = Utilities.formatDate(new Date(nowMs), tz, 'yyyy-MM-dd');
-  const accounts = new Table(SHEETS.ACCOUNTS)
+  const accounts = tableFrom_(ctx, SHEETS.ACCOUNTS)
     .filter((a) => a.operator_id === operator.operator_id && a.status !== 'REMOVED')
     .map(publicAccount_);
 
   const counts = {};
   accounts.forEach((a) => { counts[a.account_id] = { follows: 0, skips: 0, attempted: 0, recorded: 0, total: 0 }; });
-  new Table(SHEETS.ACTIVITY).rows().forEach((r) => {
+  tableFrom_(ctx, SHEETS.ACTIVITY).rows().forEach((r) => {
     if (r.operator_id !== operator.operator_id || !counts[r.account_id]) return;
     const t = parseTime_(r.created_at);
     if (isNaN(t) || Utilities.formatDate(new Date(t), tz, 'yyyy-MM-dd') !== today) return;
@@ -374,7 +389,7 @@ function apiGetState_(operator) {
     if (r.activity_status === 'RECORDED') c.recorded++;
   });
 
-  const targetRows = new Table(SHEETS.TARGETS).rows();
+  const targetRows = tableFrom_(ctx, SHEETS.TARGETS).rows();
   const claim = targetRows.find((t) => t.status === 'CLAIMED' && t.claimed_by_id === operator.operator_id && !isClaimExpired_(t, nowMs));
   // How many targets are still waiting in each account's own list.
   const targetsLeft = {};
@@ -408,4 +423,35 @@ function apiListActivity_(operator, p) {
     .slice(0, limit)
     .map((r) => Object.assign(publicActivity_(r), { target_username: targets[r.target_id] || '' }));
   return { activity: rows };
+}
+
+// ------------------------------------------------------------- one-trip sync
+
+/**
+ * Everything "Update now" needs in a single request and a single lock:
+ * target results, manually recorded activity, then fresh state. Each sheet
+ * tab is read once. Per-item problems are reported per item, never fail the
+ * whole batch.
+ */
+function apiSync_(operator, p) {
+  const statusUpdates = Array.isArray(p.statusUpdates) ? p.statusUpdates : [];
+  const records = Array.isArray(p.records) ? p.records : [];
+  if (statusUpdates.length > MAX_SYNC_BATCH || records.length > MAX_SYNC_BATCH) {
+    throw new ApiError('BAD_REQUEST', `Send at most ${MAX_SYNC_BATCH} of each kind at a time.`);
+  }
+  if (!statusUpdates.length && !records.length) return { statusResults: [], activity: null, state: getStateCore_(operator, {}) };
+  return withLock_(() => {
+    const ctx = {};
+    const statusResults = statusUpdates.map((u) => {
+      const id = u && typeof u.activity_id === 'string' ? u.activity_id : '';
+      try {
+        return Object.assign({ activity_id: id, ok: true }, updateStatusCore_(operator, u || {}, ctx));
+      } catch (err) {
+        if (!(err instanceof ApiError)) throw err;
+        return { activity_id: id, ok: false, error: { code: err.code, message: err.message } };
+      }
+    });
+    const activity = records.length ? syncActivityCore_(operator, records, ctx) : null;
+    return { statusResults, activity, state: getStateCore_(operator, ctx) };
+  });
 }
