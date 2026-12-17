@@ -1,0 +1,183 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <base target="_top">
+  <style>
+    body { font: 14px/1.45 Arial, sans-serif; color: #1d1b26; margin: 0; padding: 4px 2px; }
+    label { display: block; font-weight: bold; margin: 12px 0 4px; }
+    select, input[type=file] { width: 100%; font: inherit; }
+    .row { display: flex; gap: 8px; align-items: center; margin-top: 10px; }
+    .row label { margin: 0; font-weight: normal; }
+    .help { color: #6b6880; font-size: 12px; margin-top: 3px; }
+    button { font: inherit; padding: 7px 14px; border-radius: 6px; border: 1px solid #ccc; background: #fff; cursor: pointer; }
+    button.primary { background: #6d4aff; border-color: #6d4aff; color: #fff; font-weight: bold; }
+    button:disabled { opacity: .5; cursor: default; }
+    .box { margin-top: 14px; padding: 10px 12px; border-radius: 8px; background: #f6f5fb; border: 1px solid #e4e1ef; }
+    .error { background: #fdecec; border-color: #f5c2c2; color: #7d1111; }
+    .ok { background: #e6f5ec; border-color: #b8e0c6; }
+    ul { margin: 6px 0 0; padding-left: 18px; }
+    .actions { margin-top: 16px; display: flex; gap: 8px; }
+    .hidden { display: none; }
+  </style>
+</head>
+<body>
+  <label for="file">CSV file</label>
+  <input type="file" id="file" accept=".csv,.txt,text/csv,text/plain">
+  <div class="help">One Instagram username per row. A header row like "login" or "username" is skipped. @names and profile links are fine.</div>
+
+  <label for="tab">Add the usernames to</label>
+  <select id="tab">
+    <option value="InstagramAccounts">InstagramAccounts tab (accounts an operator works from)</option>
+    <option value="Targets">Targets tab (people to reach out to)</option>
+  </select>
+
+  <div id="operator-wrap">
+    <label for="operator">Operator who owns these accounts</label>
+    <select id="operator"><option value="">Loading…</option></select>
+  </div>
+
+  <div class="row">
+    <input type="checkbox" id="header" checked>
+    <label for="header">First row is a header — skip it</label>
+  </div>
+
+  <div id="result" class="box hidden" role="status"></div>
+
+  <div class="actions">
+    <button id="preview" disabled>Check file</button>
+    <button id="import" class="primary" disabled>Import</button>
+    <button id="close" onclick="google.script.host.close()">Close</button>
+  </div>
+
+  <script>
+    var csvText = null;
+    var lastPreviewKey = null;
+    var $ = function (id) { return document.getElementById(id); };
+
+    function el(tag, text) { var e = document.createElement(tag); if (text !== undefined) e.textContent = text; return e; }
+
+    function options() {
+      return { tab: $('tab').value, operatorId: $('tab').value === 'InstagramAccounts' ? $('operator').value : '', hasHeader: $('header').checked };
+    }
+    function key() { var o = options(); return [o.tab, o.operatorId, o.hasHeader, csvText ? csvText.length : 0].join('|'); }
+
+    function show(kind, nodes) {
+      var box = $('result');
+      box.className = 'box ' + (kind || '');
+      box.innerHTML = '';
+      nodes.forEach(function (n) { box.appendChild(n); });
+    }
+
+    function list(title, items) {
+      var wrap = el('div');
+      wrap.appendChild(el('div', title));
+      var ul = el('ul');
+      items.forEach(function (t) { ul.appendChild(el('li', t)); });
+      wrap.appendChild(ul);
+      return wrap;
+    }
+
+    function describe(s, done) {
+      var where = s.tab === 'InstagramAccounts' ? 'InstagramAccounts (for ' + s.operatorName + ')' : 'Targets';
+      var nodes = [];
+      var headline = done
+        ? 'Added ' + s.written + ' username(s) to ' + where + '.'
+        : s.toAdd + ' new username(s) will be added to ' + where + '.';
+      nodes.push(el('div', headline));
+      var details = [];
+      details.push(s.dataRows + ' row(s) read' + (s.headerSkipped ? ' (header "' + s.columnName + '" skipped)' : '') + ', column ' + s.column + '.');
+      if (s.alreadyThere) details.push(s.alreadyThere + ' already in the tab — skipped.');
+      if (s.otherOwner) details.push(s.otherOwner + ' registered to a different operator — skipped.');
+      if (s.duplicatesInFile) details.push(s.duplicatesInFile + ' repeated in the file — counted once.');
+      if (s.invalid) details.push(s.invalid + ' not valid Instagram usernames — skipped.');
+      nodes.push(list('Details:', details));
+      if (!done && s.sampleAdd.length) nodes.push(list('First few to add:', s.sampleAdd.map(function (u) { return '@' + u; })));
+      if (s.sampleInvalid.length) nodes.push(list('Skipped as invalid:', s.sampleInvalid.map(function (x) { return 'line ' + x.line + ': ' + x.value; })));
+      if (s.sampleOtherOwner.length) nodes.push(list('Belong to another operator:', s.sampleOtherOwner.map(function (u) { return '@' + u; })));
+      return nodes;
+    }
+
+    function busy(on, label) {
+      $('preview').disabled = on || !csvText;
+      $('import').disabled = on || !csvText || lastPreviewKey !== key();
+      if (on) show('', [el('div', label)]);
+    }
+
+    function changed() {
+      lastPreviewKey = null;
+      $('operator-wrap').className = $('tab').value === 'InstagramAccounts' ? '' : 'hidden';
+      busy(false);
+    }
+
+    function fail(message) { show('error', [el('div', message)]); busy(false); }
+
+    $('file').addEventListener('change', function () {
+      var f = $('file').files[0];
+      csvText = null;
+      changed();
+      if (!f) return;
+      if (f.size > 5 * 1024 * 1024) { fail('That file is too large (5 MB maximum).'); return; }
+      var reader = new FileReader();
+      reader.onload = function () { csvText = String(reader.result || ''); changed(); runPreview(); };
+      reader.onerror = function () { fail('Could not read that file.'); };
+      reader.readAsText(f);
+    });
+    ['tab', 'operator', 'header'].forEach(function (id) { $(id).addEventListener('change', function () { changed(); if (csvText) runPreview(); }); });
+
+    function runPreview() {
+      if (!csvText) return;
+      if ($('tab').value === 'InstagramAccounts' && !$('operator').value) { fail('Choose which operator these Instagram accounts belong to.'); return; }
+      var k = key();
+      busy(true, 'Checking the file…');
+      google.script.run
+        .withSuccessHandler(function (res) {
+          if (!res.ok) { fail(res.error); return; }
+          lastPreviewKey = k;
+          show('', describe(res.data, false));
+          busy(false);
+          $('import').disabled = res.data.toAdd === 0;
+        })
+        .withFailureHandler(function (e) { fail(e.message || String(e)); })
+        .previewCsvImport(csvText, options());
+    }
+
+    $('preview').addEventListener('click', runPreview);
+    $('import').addEventListener('click', function () {
+      busy(true, 'Importing…');
+      google.script.run
+        .withSuccessHandler(function (res) {
+          if (!res.ok) { fail(res.error); return; }
+          show('ok', describe(res.data, true));
+          csvText = null;
+          lastPreviewKey = null;
+          $('file').value = '';
+          busy(false);
+        })
+        .withFailureHandler(function (e) { fail(e.message || String(e)); })
+        .importCsv(csvText, options());
+    });
+
+    google.script.run
+      .withSuccessHandler(function (res) {
+        var sel = $('operator');
+        sel.innerHTML = '';
+        if (!res.operators.length) {
+          sel.appendChild(el('option', 'No active operators — add one first'));
+          sel.options[0].value = '';
+        } else {
+          sel.appendChild(el('option', 'Choose an operator…'));
+          sel.options[0].value = '';
+          res.operators.forEach(function (o) {
+            var opt = el('option', o.operator_name + ' (' + o.operator_id + ')');
+            opt.value = o.operator_id;
+            sel.appendChild(opt);
+          });
+          if (res.operators.length === 1) sel.value = res.operators[0].operator_id;
+        }
+        changed();
+      })
+      .withFailureHandler(function (e) { fail(e.message || String(e)); })
+      .getImportOptions();
+  </script>
+</body>
+</html>

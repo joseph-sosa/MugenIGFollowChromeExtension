@@ -8,6 +8,7 @@ function onOpen() {
     .createMenu('Mugen IG Follow')
     .addItem('Set up sheets', 'menuSetupSheets')
     .addItem('Check targets', 'menuCheckTargets')
+    .addItem('Import usernames from CSV…', 'menuImportCsv')
     .addSeparator()
     .addItem('Add operator…', 'menuAddOperator')
     .addItem('Reset operator access key…', 'menuResetOperatorKey')

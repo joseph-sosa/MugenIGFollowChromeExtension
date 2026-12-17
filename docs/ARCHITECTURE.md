@@ -15,6 +15,7 @@
 | `Validation.js` | `ApiError`, username normalization, input checks, formula-injection guard. |
 | `Config.js` | Constants and Script Properties. |
 | `Setup.js` | Owner menu: set up tabs, check targets, manage operators, claim cleanup trigger. |
+| `Import.js` + `ImportDialog.html` | Menu → Import usernames from CSV: parses the file, validates and de-duplicates usernames, previews, then appends to InstagramAccounts (for one operator) or Targets in one locked batch. Reachable only from the sheet menu, not the Web App. |
 
 **Chrome extension** (`extension/`)
 

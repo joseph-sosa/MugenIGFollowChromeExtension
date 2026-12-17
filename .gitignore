@@ -25,3 +25,7 @@ apps-script/.clasp.json
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# Username lists contain real people's handles — keep them out of Git
+*.csv
+!tests/fixtures/*.csv

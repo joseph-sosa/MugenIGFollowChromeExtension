@@ -16,6 +16,7 @@ Chrome profile (operator B) ─┘   (auth + locking)     ├─ Targets
 - [Repository layout](#repository-layout)
 - [1. Spreadsheet setup](#1-spreadsheet-setup)
 - [2. Apps Script deployment](#2-apps-script-deployment)
+  - [Import usernames from a CSV file](#import-usernames-from-a-csv-file)
 - [3. Add operators](#3-add-operators)
 - [4. Install the extension](#4-install-the-extension)
 - [5. Configure each operator's profile](#5-configure-each-operators-profile)
@@ -40,12 +41,13 @@ MugenIGFollowChromeExtension/
 ├── apps-script/               Google Apps Script API (bound to the sheet)
 │   ├── appsscript.json
 │   ├── .clasp.json.example
-│   └── src/                   Config, Validation, Sheets, Auth, Api, Code, Setup
+│   └── src/                   Config, Validation, Sheets, Auth, Api, Code, Setup,
+│                              Import + ImportDialog.html (CSV importer)
 ├── config/
 │   └── operator-config.example.json   Template for an operator's settings file
 ├── docs/
 ├── scripts/check-syntax.js    `npm run check` — parses every source file
-├── tests/                     Node tests (no dependencies): API + extension logic
+├── tests/                     Node tests (no dependencies): API, CSV import, extension logic
 ├── package.json
 └── README.md
 ```
@@ -73,7 +75,7 @@ Activity status: `COMPLETED` (operator confirmed it in the target workflow), `AT
 
 1. In the sheet: **Extensions → Apps Script**. Name the project **Mugen IG Follow API**.
 2. **Project Settings** (gear) → tick **Show "appsscript.json" manifest file in editor**. Open `appsscript.json` and replace its contents with [`apps-script/appsscript.json`](apps-script/appsscript.json). Change `timeZone` if you're not on US Central time — it decides when "today" starts for daily totals.
-3. Delete the default `Code.gs`. For each file in [`apps-script/src/`](apps-script/src) create a script file with the same name (`Config`, `Validation`, `Sheets`, `Auth`, `Api`, `Code`, `Setup`) and paste its contents. Click **Save**.
+3. Delete the default `Code.gs`. For each `.js` file in [`apps-script/src/`](apps-script/src) create a script file with the same name (`Config`, `Validation`, `Sheets`, `Auth`, `Api`, `Code`, `Setup`, `Import`) and paste its contents. Then **＋ → HTML**, name it `ImportDialog`, and paste in `ImportDialog.html`. Click **Save**.
 4. Go back to the sheet and reload it. A **Mugen IG Follow** menu appears (it can take a few seconds).
 5. **Mugen IG Follow → Set up sheets**. Google asks you to authorize the script the first time — it only requests access to *this* spreadsheet, its menus and its triggers.
 6. **Mugen IG Follow → Install automatic claim cleanup** (returns abandoned targets to the queue every 15 minutes).
@@ -102,6 +104,18 @@ Project Settings → Script Properties:
 ### Add targets
 
 Paste Instagram usernames (or profile links) into the `username` column of **Targets**, one per row. Then run **Mugen IG Follow → Check targets**: it fills in `target_id` and `PENDING`, tidies usernames, and lists rows the extension will skip (invalid usernames, duplicates).
+
+### Import usernames from a CSV file
+
+Instead of pasting names one by one, use **Mugen IG Follow → Import usernames from CSV…**:
+
+1. Choose the `.csv` file. It should have one username per row; a header row such as `login` or `username` is detected and skipped (untick **First row is a header** if your file has none). If the file has several columns, the one with a username-style header is used, otherwise the first.
+2. Choose where the names go:
+   - **InstagramAccounts:** pick the operator who owns these accounts. Each row gets an `account_id`, that `operator_id`, and `ACTIVE`, so it shows up in that operator's extension right away.
+   - **Targets:** rows get a `target_id` and `PENDING`, ready to be claimed.
+3. The dialog shows what will happen: how many names are new, already in the tab, repeated in the file, registered to another operator, or not valid usernames. Then press **Import**.
+
+Importing the same file twice adds nothing new. Up to 20,000 rows (5 MB) per file; all new rows are written in one batch.
 
 ## 3. Add operators
 

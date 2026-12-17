@@ -26,7 +26,8 @@ Use two Chrome profiles (Operator A and B) with the extension loaded unpacked an
 | 9 | Owner removes A's spreadsheet sharing | A's extension keeps working (API access is separate). |
 | 10 | Add `@Some.User` and `https://instagram.com/some.user` | Second shows "already in your list". |
 | 11 | Put `=1+1` in a manual note | Stored as `'=1+1` (text, not a formula). |
-| 12 | Check `chrome://extensions` → Details → Permissions | Only "Read and change your data on script.google.com and script.googleusercontent.com"; no access to Instagram. |
+| 12 | Menu → **Import usernames from CSV…** with a file whose first row is `login` | `login` is not imported; preview counts match the file; importing again adds 0. Imported accounts appear in that operator's extension after **Sync now**. |
+| 13 | Check `chrome://extensions` → Details → Permissions | Only "Read and change your data on script.google.com and script.googleusercontent.com"; no access to Instagram. |
 
 ## Updating the Apps Script after code changes
 
