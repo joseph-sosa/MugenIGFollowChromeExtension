@@ -15,6 +15,7 @@
 | `Validation.js` | `ApiError`, username normalization, input checks, formula-injection guard. |
 | `Config.js` | Constants and Script Properties. |
 | `Setup.js` | Owner menu: set up tabs, check targets, manage operators, claim cleanup trigger. |
+| `Assign.js` | Splits targets across active accounts (balanced on import, minimal-move rebalance when accounts change) and keeps the readable name columns in step with the hidden id columns. |
 | `Import.js` + `ImportDialog.html` | Menu → Import usernames from CSV: parses the file, validates and de-duplicates usernames, previews, then appends to InstagramAccounts (for one operator) or Targets in one locked batch. Reachable only from the sheet menu, not the Web App. |
 
 **Chrome extension** (`extension/`)
@@ -44,7 +45,7 @@ Response: `{ "ok": true, "data": … }` or `{ "ok": false, "error": { "code", "m
 | `registerOperator` | `operator_name?` | Confirms identity; optionally sets display name. Operators are created by the owner. |
 | `registerAccount` | `username` | Idempotent. `CONFLICT` if another operator owns it. Re-activates a removed account. |
 | `updateAccount` | `account_id`, `status?`, `username?` | `ACTIVE` / `PAUSED` / `REMOVED`. |
-| `claimNext` | `account_id` | Locked. Returns the operator's existing live claim if any (one at a time), else the first `PENDING` or expired target. Skips invalid and duplicate usernames. |
+| `claimNext` | `account_id` | Locked. Returns the operator's existing live claim if any (one at a time); otherwise the first `PENDING` (or expired) target assigned to this account, else the first one with no active owner. Never another active account's target. Skips invalid and duplicate usernames. |
 | `heartbeat` | `target_id` | Locked. Extends the claim; re-claims if it lapsed and nobody took it; `CLAIM_LOST` otherwise. |
 | `releaseClaim` | `target_id` | Locked. Returns your claim to `PENDING`. |
 | `updateStatus` | `target_id`, `status`, `account_id`, `activity_id`, `notes?`, `created_at?` | Locked. Sets `FOLLOWED`/`SKIPPED`/`ERROR` and writes the activity row in one step. Idempotent on `activity_id`. If the claim was lost the activity is still recorded and the target left alone (`targetUpdated: false, reason`). |
@@ -53,6 +54,14 @@ Response: `{ "ok": true, "data": … }` or `{ "ok": false, "error": { "code", "m
 | `listActivity` | `account_id?`, `limit?` | Newest first. |
 
 Error codes: `BAD_REQUEST`, `UNAUTHORIZED`, `FORBIDDEN`, `NOT_FOUND`, `CONFLICT`, `CLAIM_LOST`, `BUSY`, `CONFIG_ERROR`, `INTERNAL`.
+
+## Names and hidden ids
+
+Each tab shows readable names (`operator`, `account`, `target`, `claimed_by`, `assigned_*`) and keeps the ids that link the tabs in hidden `*_id` columns. All logic uses the ids; names are copies written alongside them and refreshed after renames (operator names are unique). "Set up sheets" migrates older sheets: it moves operator ids out of `Targets.claimed_by` into `claimed_by_id`, puts columns in the standard order (extra owner columns go last), hides the id columns and fills in the names.
+
+## Target assignment
+
+Targets carry `assigned_account_id`. Accounts that can receive targets are `ACTIVE` and belong to an `ACTIVE` operator. Imports assign each new target to the account with the fewest open targets. Rebalancing (on account add/pause/resume/remove, operator disable/enable, account import, and from the menu) gives each account ⌊P/N⌋ or ⌈P/N⌉ of the P pending targets, keeping existing assignments where possible. `getState` returns `targetsLeft` per account.
 
 ## Claims
 

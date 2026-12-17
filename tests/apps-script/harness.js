@@ -47,6 +47,7 @@ class FakeSheet {
     this.name = name;
     this.data = [];
     this.writes = 0;
+    this.hidden = new Set();
   }
   getLastRow() {
     for (let i = this.data.length - 1; i >= 0; i--) {
@@ -67,6 +68,10 @@ class FakeSheet {
     return new FakeRange(this, row, col, nr, nc);
   }
   setFrozenRows() {}
+  hideColumns(col) { this.hidden.add(col); }
+  showColumns(col) { this.hidden.delete(col); }
+  /** Header names of hidden columns (for tests). */
+  hiddenHeaders() { return [...this.hidden].sort((a, b) => a - b).map((c) => this.data[0][c - 1]); }
 }
 
 class FakeSpreadsheet {

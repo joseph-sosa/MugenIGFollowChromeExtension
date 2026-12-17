@@ -51,10 +51,16 @@ function isClaimExpired_(t, nowMs) {
 
 /** Clears a claim so the target returns to the queue. */
 function releaseTargetRow_(table, t, iso) {
-  table.update(t, { status: 'PENDING', claimed_by: '', claimed_at: '', claim_expires_at: '', updated_at: iso });
+  table.update(t, { status: 'PENDING', claimed_by: '', claimed_by_id: '', claimed_at: '', claim_expires_at: '', updated_at: iso });
 }
 
 // ---------------------------------------------------------------- operators
+
+/** Operator names are shown instead of ids, so they must be unique (case-insensitive). */
+function requireUniqueOperatorName_(table, name, exceptId) {
+  const clash = table.find((r) => r.operator_id !== exceptId && String(r.operator_name).toLowerCase() === name.toLowerCase());
+  if (clash) throw new ApiError('CONFLICT', `Another operator is already called "${name}". Pick a different name.`);
+}
 
 function apiPing_(operator) {
   return { operator: publicOperator_(operator), serverTime: now_().toISOString() };
@@ -71,7 +77,10 @@ function apiRegisterOperator_(operator, p) {
   return withLock_(() => {
     const table = new Table(SHEETS.OPERATORS);
     const row = table.find((r) => r.operator_id === operator.operator_id);
+    if (row.operator_name === name) return { operator: publicOperator_(row) };
+    requireUniqueOperatorName_(table, name, operator.operator_id);
     table.update(row, { operator_name: name, updated_at: now_().toISOString() });
+    refreshDisplayNamesUnlocked_();
     return { operator: publicOperator_(row) };
   });
 }
@@ -91,15 +100,19 @@ function apiRegisterAccount_(operator, p) {
       return { account: publicAccount_(live), created: false };
     }
     const removed = table.find((a) => a.username === username && a.operator_id === operator.operator_id);
+    let row;
+    let created = false;
     if (removed) {
-      table.update(removed, { status: 'ACTIVE', updated_at: iso });
-      return { account: publicAccount_(removed), created: false };
+      row = table.update(removed, { status: 'ACTIVE', operator: operator.operator_name, updated_at: iso });
+    } else {
+      row = table.append({
+        account_id: newId_('acc_'), operator: operator.operator_name, operator_id: operator.operator_id, username,
+        status: 'ACTIVE', created_at: iso, updated_at: iso,
+      });
+      created = true;
     }
-    const row = table.append({
-      account_id: newId_('acc_'), operator_id: operator.operator_id, username,
-      status: 'ACTIVE', created_at: iso, updated_at: iso,
-    });
-    return { account: publicAccount_(row), created: true };
+    rebalanceTargetsUnlocked_({ accounts: table });
+    return { account: publicAccount_(row), created };
   });
 }
 
@@ -117,7 +130,10 @@ function apiUpdateAccount_(operator, p) {
     }
     if (!Object.keys(changes).length) throw new ApiError('BAD_REQUEST', 'Nothing to update.');
     changes.updated_at = now_().toISOString();
+    const statusChanged = changes.status !== undefined && changes.status !== acc.status;
     table.update(acc, changes);
+    if (changes.username) refreshDisplayNamesUnlocked_();
+    if (statusChanged) rebalanceTargetsUnlocked_({ accounts: table });
     return { account: publicAccount_(acc) };
   });
 }
@@ -130,7 +146,7 @@ function apiUpdateAccount_(operator, p) {
  * receive the same target. Expired claims are treated as available again.
  */
 function apiClaimNext_(operator, p) {
-  requireOwnedAccount_(operator, p.account_id, { requireActive: true });
+  const account = requireOwnedAccount_(operator, p.account_id, { requireActive: true });
   return withLock_(() => {
     const nowMs = now_().getTime();
     const iso = new Date(nowMs).toISOString();
@@ -139,31 +155,37 @@ function apiClaimNext_(operator, p) {
     const rows = table.rows();
 
     // One active claim per operator: a repeated request returns the same target.
-    const mine = rows.find((t) => t.status === 'CLAIMED' && t.claimed_by === operator.operator_id && !isClaimExpired_(t, nowMs));
+    const mine = rows.find((t) => t.status === 'CLAIMED' && t.claimed_by_id === operator.operator_id && !isClaimExpired_(t, nowMs));
     if (mine) return { target: publicTarget_(mine), reused: true, claimTtlMinutes: ttl };
 
+    // Targets assigned to this account come first; then any target whose
+    // assigned account can't use it (none, paused, removed, operator disabled).
+    const assignable = {};
+    assignableAccounts_(new Table(SHEETS.ACCOUNTS), new Table(SHEETS.OPERATORS)).forEach((a) => { assignable[a.account_id] = true; });
     const seen = {};
-    let next = null;
-    for (let i = 0; i < rows.length; i++) {
+    let ownPick = null;
+    let freePick = null;
+    for (let i = 0; i < rows.length && !ownPick; i++) {
       const t = rows[i];
       const username = normalizeUsername_(t.username);
       if (!username) continue; // invalid row; reported by "Check targets" in the menu
-      const status = t.status || 'PENDING';
-      const busy = FINAL_TARGET_STATUSES.indexOf(status) !== -1 || (status === 'CLAIMED' && !isClaimExpired_(t, nowMs));
-      const available = status === 'PENDING' || (status === 'CLAIMED' && isClaimExpired_(t, nowMs));
       if (seen[username]) continue; // duplicate username further down the sheet
       seen[username] = true;
-      if (busy || !available) continue;
-      next = { row: t, username };
-      break;
+      const status = t.status || 'PENDING';
+      const available = status === 'PENDING' || (status === 'CLAIMED' && isClaimExpired_(t, nowMs));
+      if (!available) continue;
+      if (t.assigned_account_id === account.account_id) ownPick = { row: t, username };
+      else if (!freePick && !assignable[t.assigned_account_id]) freePick = { row: t, username };
     }
+    const next = ownPick || freePick;
     if (!next) return { target: null, claimTtlMinutes: ttl };
 
     table.update(next.row, {
       target_id: next.row.target_id || newId_('tgt_'),
       username: next.username,
       status: 'CLAIMED',
-      claimed_by: operator.operator_id,
+      claimed_by: operator.operator_name,
+      claimed_by_id: operator.operator_id,
       claimed_at: iso,
       claim_expires_at: new Date(nowMs + ttl * 60000).toISOString(),
       updated_at: iso,
@@ -182,12 +204,12 @@ function apiHeartbeat_(operator, p) {
     const table = new Table(SHEETS.TARGETS);
     const t = table.find((r) => r.target_id === targetId);
     if (!t) throw new ApiError('NOT_FOUND', 'That target no longer exists in the sheet.');
-    const mineStill = t.status === 'CLAIMED' && t.claimed_by === operator.operator_id;
+    const mineStill = t.status === 'CLAIMED' && t.claimed_by_id === operator.operator_id;
     const free = t.status === 'PENDING' || t.status === '' || (t.status === 'CLAIMED' && isClaimExpired_(t, nowMs));
     if (!mineStill && !free) {
       throw new ApiError('CLAIM_LOST', `@${t.username} is no longer yours — another operator has it or it was finished.`);
     }
-    const changes = { status: 'CLAIMED', claimed_by: operator.operator_id, claim_expires_at: new Date(nowMs + ttl * 60000).toISOString(), updated_at: iso };
+    const changes = { status: 'CLAIMED', claimed_by: operator.operator_name, claimed_by_id: operator.operator_id, claim_expires_at: new Date(nowMs + ttl * 60000).toISOString(), updated_at: iso };
     if (!mineStill) changes.claimed_at = iso;
     table.update(t, changes);
     return { target: publicTarget_(t), claimTtlMinutes: ttl };
@@ -199,7 +221,7 @@ function apiReleaseClaim_(operator, p) {
   return withLock_(() => {
     const table = new Table(SHEETS.TARGETS);
     const t = table.find((r) => r.target_id === targetId);
-    if (!t || t.status !== 'CLAIMED' || t.claimed_by !== operator.operator_id) return { released: false };
+    if (!t || t.status !== 'CLAIMED' || t.claimed_by_id !== operator.operator_id) return { released: false };
     releaseTargetRow_(table, t, now_().toISOString());
     return { released: true };
   });
@@ -233,10 +255,10 @@ function apiUpdateStatus_(operator, p) {
 
     let targetUpdated = false;
     let reason = '';
-    const heldByMe = t.status === 'CLAIMED' && t.claimed_by === operator.operator_id;
-    const unclaimed = t.status === 'PENDING' || t.status === '' || (t.status === 'CLAIMED' && !t.claimed_by);
+    const heldByMe = t.status === 'CLAIMED' && t.claimed_by_id === operator.operator_id;
+    const unclaimed = t.status === 'PENDING' || t.status === '' || (t.status === 'CLAIMED' && !t.claimed_by_id);
     if (heldByMe || unclaimed) {
-      targets.update(t, { status, claimed_by: operator.operator_id, claim_expires_at: '', updated_at: iso });
+      targets.update(t, { status, claimed_by: operator.operator_name, claimed_by_id: operator.operator_id, claim_expires_at: '', updated_at: iso });
       targetUpdated = true;
     } else if (t.status === status) {
       reason = 'ALREADY_SET';
@@ -249,6 +271,9 @@ function apiUpdateStatus_(operator, p) {
     const fullNotes = reason ? (notes ? notes + ' ' : '') + `[target not changed: ${reason}]` : notes;
     activity.append({
       activity_id: activityId,
+      operator: operator.operator_name,
+      account: acc.username,
+      target: t.username,
       operator_id: operator.operator_id,
       account_id: acc.account_id,
       target_id: t.target_id,
@@ -297,19 +322,21 @@ function apiSyncActivity_(operator, p) {
         const type = requireEnum_(rec.activity_type, ACTIVITY_TYPES, 'activity_type');
         const status = requireEnum_(rec.activity_status || 'RECORDED', ACTIVITY_STATUSES, 'activity_status');
         const targetId = optionalId_(rec.target_id, 'target_id');
-        if (targetId && !targets.find((t) => t.target_id === targetId)) {
+        const targetRow = targetId ? targets.find((t) => t.target_id === targetId) : null;
+        if (targetId && !targetRow) {
           throw new ApiError('NOT_FOUND', 'Referenced target does not exist.');
         }
-        let notes = sanitizeText_(rec.notes, 500);
-        if (rec.target_username !== undefined && rec.target_username !== '') {
-          const u = requireUsername_(rec.target_username, 'target_username');
-          notes = ('@' + u + (notes ? ' — ' + notes : '')).slice(0, 540);
+        let targetName = targetRow ? targetRow.username : '';
+        if (!targetName && rec.target_username !== undefined && rec.target_username !== '') {
+          targetName = requireUsername_(rec.target_username, 'target_username');
         }
         existing[id] = true;
         toWrite.push({
-          activity_id: id, operator_id: operator.operator_id, account_id: acc.account_id,
-          target_id: targetId, activity_type: type, activity_status: status,
-          created_at: clientTimeOrNow_(rec.created_at, nowMs), notes,
+          activity_id: id,
+          operator: operator.operator_name, account: acc.username, target: targetName,
+          operator_id: operator.operator_id, account_id: acc.account_id, target_id: targetId,
+          activity_type: type, activity_status: status,
+          created_at: clientTimeOrNow_(rec.created_at, nowMs), notes: sanitizeText_(rec.notes, 500),
         });
         accepted.push(id);
       } catch (err) {
@@ -345,8 +372,16 @@ function apiGetState_(operator) {
     if (r.activity_status === 'RECORDED') c.recorded++;
   });
 
-  const claim = new Table(SHEETS.TARGETS).find((t) => t.status === 'CLAIMED' && t.claimed_by === operator.operator_id && !isClaimExpired_(t, nowMs));
+  const targetRows = new Table(SHEETS.TARGETS).rows();
+  const claim = targetRows.find((t) => t.status === 'CLAIMED' && t.claimed_by_id === operator.operator_id && !isClaimExpired_(t, nowMs));
+  // How many targets are still waiting in each account's own list.
+  const targetsLeft = {};
+  accounts.forEach((a) => { targetsLeft[a.account_id] = 0; });
+  targetRows.forEach((t) => {
+    if (t.assigned_account_id in targetsLeft && isPendingTarget_(t)) targetsLeft[t.assigned_account_id]++;
+  });
   return {
+    targetsLeft,
     operator: publicOperator_(operator),
     accounts,
     todayCounts: counts,

@@ -15,14 +15,33 @@ const SHEETS = {
   ACTIVITY: 'ActivityLog',
 };
 
+/**
+ * Column layout of each tab, in display order. Readable name columns
+ * (operator, account, target, claimed_by, assigned_*) are what people see.
+ * The *_id columns at the end are the real links between tabs; they're hidden
+ * by "Set up sheets" so names can change without breaking anything.
+ */
 const HEADERS = {
   Operators: ['operator_id', 'operator_name', 'status', 'created_at', 'updated_at'],
-  InstagramAccounts: ['account_id', 'operator_id', 'username', 'status', 'created_at', 'updated_at'],
-  Targets: ['target_id', 'username', 'status', 'claimed_by', 'claimed_at', 'claim_expires_at', 'updated_at'],
-  ActivityLog: [
-    'activity_id', 'operator_id', 'account_id', 'target_id',
-    'activity_type', 'activity_status', 'created_at', 'notes',
+  InstagramAccounts: ['account_id', 'operator', 'username', 'status', 'created_at', 'updated_at', 'operator_id'],
+  Targets: [
+    'target_id', 'username', 'status', 'assigned_account', 'assigned_operator',
+    'claimed_by', 'claimed_at', 'claim_expires_at', 'updated_at',
+    'assigned_account_id', 'claimed_by_id',
   ],
+  ActivityLog: [
+    'activity_id', 'operator', 'account', 'target',
+    'activity_type', 'activity_status', 'created_at', 'notes',
+    'operator_id', 'account_id', 'target_id',
+  ],
+};
+
+/** ID columns hidden from view (still read and written by the script). */
+const HIDDEN_COLUMNS = {
+  Operators: [],
+  InstagramAccounts: ['operator_id'],
+  Targets: ['assigned_account_id', 'claimed_by_id'],
+  ActivityLog: ['operator_id', 'account_id', 'target_id'],
 };
 
 const OPERATOR_STATUSES = ['ACTIVE', 'DISABLED'];

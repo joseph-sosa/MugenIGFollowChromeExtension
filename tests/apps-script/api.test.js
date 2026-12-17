@@ -15,25 +15,56 @@ function setup() {
 }
 
 describe('setup', () => {
-  test('creates all four tabs with PRD headers and is idempotent', () => {
+  test('creates all four tabs with name columns shown and id columns hidden; idempotent', () => {
     const h = createHarness();
     h.g.setupSheets_();
-    assert.deepEqual(h.sheet('Targets').data[0], ['target_id', 'username', 'status', 'claimed_by', 'claimed_at', 'claim_expires_at', 'updated_at']);
-    assert.deepEqual(h.sheet('ActivityLog').data[0].length, 8);
+    assert.deepEqual(h.sheet('Targets').data[0], ['target_id', 'username', 'status', 'assigned_account', 'assigned_operator', 'claimed_by', 'claimed_at', 'claim_expires_at', 'updated_at', 'assigned_account_id', 'claimed_by_id']);
+    assert.deepEqual(h.sheet('ActivityLog').data[0].slice(0, 4), ['activity_id', 'operator', 'account', 'target']);
+    assert.deepEqual(h.sheet('InstagramAccounts').data[0].slice(0, 3), ['account_id', 'operator', 'username']);
+    assert.deepEqual(h.sheet('Targets').hiddenHeaders(), ['assigned_account_id', 'claimed_by_id']);
+    assert.deepEqual(h.sheet('ActivityLog').hiddenHeaders(), ['operator_id', 'account_id', 'target_id']);
+    assert.deepEqual(h.sheet('InstagramAccounts').hiddenHeaders(), ['operator_id']);
     const again = h.g.setupSheets_();
     assert.match(again[0], /already in place/);
   });
 
-  test('adds missing columns without disturbing existing ones', () => {
+  test('adds missing columns, keeps the owner\u2019s extra columns (moved to the end) and their data', () => {
     const h = createHarness();
     const s = h.spreadsheet.insertSheet('Targets');
-    s.data.push(['username', 'my notes']);
-    s.data.push(['someone', 'keep me']);
+    s.data.push(['my notes', 'username']);
+    s.data.push(['keep me', 'someone']);
     h.g.setupSheets_();
-    assert.equal(s.data[0][0], 'username');
-    assert.equal(s.data[0][1], 'my notes');
-    assert.ok(s.data[0].includes('target_id'));
-    assert.equal(s.data[1][1], 'keep me');
+    const header = s.data[0];
+    assert.equal(header[header.length - 1], 'my notes');
+    assert.equal(s.data[1][header.indexOf('my notes')], 'keep me');
+    assert.equal(s.data[1][header.indexOf('username')], 'someone');
+  });
+
+  test('migrates sheets from the previous version (ids in claimed_by, no name columns)', () => {
+    const h = createHarness();
+    const ops = h.spreadsheet.insertSheet('Operators');
+    ops.data.push(['operator_id', 'operator_name', 'status', 'created_at', 'updated_at']);
+    ops.data.push(['op_0123456789abcdef', 'Sarah', 'ACTIVE', '', '']);
+    const acc = h.spreadsheet.insertSheet('InstagramAccounts');
+    acc.data.push(['account_id', 'operator_id', 'username', 'status', 'created_at', 'updated_at']);
+    acc.data.push(['acc_1111111111111111', 'op_0123456789abcdef', 'nknknk', 'ACTIVE', '', '']);
+    const tg = h.spreadsheet.insertSheet('Targets');
+    tg.data.push(['target_id', 'username', 'status', 'claimed_by', 'claimed_at', 'claim_expires_at', 'updated_at']);
+    tg.data.push(['tgt_2222222222222222', 'dj_nova', 'FOLLOWED', 'op_0123456789abcdef', '', '', '']);
+    tg.data.push(['tgt_3333333333333333', 'bass_queen', 'PENDING', '', '', '', '']);
+    const log = h.spreadsheet.insertSheet('ActivityLog');
+    log.data.push(['activity_id', 'operator_id', 'account_id', 'target_id', 'activity_type', 'activity_status', 'created_at', 'notes']);
+    log.data.push(['a-0000001', 'op_0123456789abcdef', 'acc_1111111111111111', 'tgt_2222222222222222', 'FOLLOW', 'COMPLETED', '', '']);
+    h.g.setupSheets_();
+    assert.equal(h.rows('InstagramAccounts')[0].operator, 'Sarah');
+    const t = h.rows('Targets');
+    assert.equal(t[0].claimed_by, 'Sarah');
+    assert.equal(t[0].claimed_by_id, 'op_0123456789abcdef');
+    assert.equal(t[1].assigned_account, 'nknknk', 'pending target assigned during setup');
+    assert.equal(t[1].assigned_operator, 'Sarah');
+    const a = h.rows('ActivityLog')[0];
+    assert.deepEqual([a.operator, a.account, a.target], ['Sarah', 'nknknk', 'dj_nova']);
+    assert.equal(a.operator_id, 'op_0123456789abcdef');
   });
 });
 
@@ -313,7 +344,8 @@ describe('updateStatus and activity', () => {
     const r = alex('updateStatus', { target_id: t.target_id, status: 'FOLLOWED', account_id: accA.account_id, activity_id: 'a-0000004' }).data;
     assert.equal(r.targetUpdated, false);
     assert.equal(r.reason, 'CLAIM_LOST');
-    assert.equal(h.rows('Targets')[0].claimed_by, ctx.b.operator_id);
+    assert.equal(h.rows('Targets')[0].claimed_by_id, ctx.b.operator_id);
+    assert.equal(h.rows('Targets')[0].claimed_by, 'Bri');
     assert.match(h.rows('ActivityLog')[0].notes, /CLAIM_LOST/);
   });
 
@@ -338,7 +370,10 @@ describe('updateStatus and activity', () => {
     assert.deepEqual(res.duplicates, ['m-0000001']);
     assert.deepEqual(res.rejected.map((r) => r.activity_id), ['m-0000002', 'm-0000003']);
     const log = h.rows('ActivityLog');
-    assert.equal(log[0].notes, '@someone — from phone');
+    assert.equal(log[0].target, 'someone');
+    assert.equal(log[0].notes, 'from phone');
+    assert.equal(log[0].operator, 'Alex');
+    assert.equal(log[0].account, 'mugen.alex');
     assert.equal(log[0].activity_status, 'RECORDED');
     assert.ok(log[1].notes.startsWith("'="), 'formula injection neutralized');
     // A second sync of the same batch writes nothing new.

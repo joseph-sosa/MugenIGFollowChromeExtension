@@ -74,7 +74,10 @@ function progressCard() {
       h('div', { class: 'waiting', style: `width:${pctWait}%` })),
     h('div', { class: 'small muted' },
       t.pendingFollows ? `${t.syncedFollows} saved · ${t.pendingFollows} waiting to save` : 'All of today\u2019s activity is up to date',
-      view.accounts.length > 1 ? ` · ${view.totals.follows} across all accounts` : ''));
+      view.accounts.length > 1 ? ` · ${view.totals.follows} across all accounts` : ''),
+    acc && acc.today.targetsLeft !== null
+      ? h('div', { class: 'small muted' }, acc.today.targetsLeft === 1 ? '1 target left in this account\u2019s list' : `${acc.today.targetsLeft} targets left in this account\u2019s list`)
+      : null);
 }
 
 function sessionCard() {

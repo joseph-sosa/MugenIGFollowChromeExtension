@@ -76,6 +76,30 @@ class Table {
     return row;
   }
 
+  /** Changes fields on a cached row without writing; follow with writeColumns(). */
+  setFields(row, changes) {
+    Object.keys(changes).forEach((k) => {
+      if (!(k in this.cols)) throw new Error(`Unknown column ${k} in ${this.name}`);
+      const v = changes[k] === null || changes[k] === undefined ? '' : changes[k];
+      row._raw[this.cols[k]] = v;
+      row[k] = String(v);
+    });
+  }
+
+  /**
+   * Writes whole columns from the cached rows — one call per column, so bulk
+   * changes (renames, rebalancing) stay fast. Skips columns that didn't change.
+   */
+  writeColumns(headers, changed) {
+    const rows = this.rows();
+    if (!rows.length) return;
+    headers.forEach((h) => {
+      if (changed && !changed[h]) return;
+      const c = this.cols[h];
+      this.sheet.getRange(2, c + 1, rows.length, 1).setValues(rows.map((r) => [r._raw[c]]));
+    });
+  }
+
   append(fields) {
     return this.appendMany([fields])[0];
   }

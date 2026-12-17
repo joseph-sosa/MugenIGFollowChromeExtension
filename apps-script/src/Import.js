@@ -124,9 +124,9 @@ function requireImportTarget_(opts) {
  *   existing   — already in the tab (skipped)
  *   otherOwner — InstagramAccounts registered to a different operator (skipped)
  */
-function planImport_(tab, operator, usernames) {
+function planImport_(tab, operator, usernames, opts) {
   const table = new Table(tab);
-  const plan = { table, add: [], reactivate: [], existing: [], otherOwner: [] };
+  const plan = { table, add: [], reactivate: [], existing: [], otherOwner: [], picks: [], split: [] };
   const byName = {};
   table.rows().forEach((r) => {
     const u = normalizeUsername_(r.username);
@@ -147,7 +147,21 @@ function planImport_(tab, operator, usernames) {
     const removedMine = rows.find((r) => r.operator_id === operator.operator_id);
     if (removedMine) plan.reactivate.push(removedMine); else plan.add.push(u);
   });
+  if (tab === SHEETS.TARGETS && !(opts && opts.split === false)) {
+    planSplit_(plan, table.rows());
+  }
   return plan;
+}
+
+/** Spreads the new targets over active accounts, topping up the emptiest first. */
+function planSplit_(plan, targetRows) {
+  const accounts = assignableAccounts_(new Table(SHEETS.ACCOUNTS), new Table(SHEETS.OPERATORS));
+  plan.picks = pickAccountsBalanced_(plan.add.length, accounts, targetRows);
+  plan.split = accounts.map((a) => {
+    const before = targetRows.filter((t) => t.assigned_account_id === a.account_id && isPendingTarget_(t)).length;
+    const add = plan.picks.filter((x) => x && x.account_id === a.account_id).length;
+    return { username: a.username, operator_name: a.operator_name, add, pendingAfter: before + add };
+  });
 }
 
 function summarizeImport_(extracted, plan, tab, operator) {
@@ -167,6 +181,8 @@ function summarizeImport_(extracted, plan, tab, operator) {
     sampleAdd: plan.add.concat(plan.reactivate.map((r) => r.username)).slice(0, IMPORT_SAMPLE_SIZE),
     sampleInvalid: extracted.invalid.slice(0, IMPORT_SAMPLE_SIZE),
     sampleOtherOwner: plan.otherOwner.slice(0, IMPORT_SAMPLE_SIZE),
+    split: plan.split,
+    unassigned: tab === SHEETS.TARGETS ? plan.picks.filter((x) => !x).length + (plan.picks.length ? 0 : plan.add.length) : 0,
   };
 }
 
@@ -175,18 +191,20 @@ function importUsernames_(text, opts) {
   const extracted = extractUsernamesFromCsv_(text, opts);
   return withLock_(() => {
     const target = requireImportTarget_(opts);
-    const plan = planImport_(target.tab, target.operator, extracted.usernames);
+    const plan = planImport_(target.tab, target.operator, extracted.usernames, opts);
     const iso = now_().toISOString();
     if (target.tab === SHEETS.ACCOUNTS) {
       plan.table.appendMany(plan.add.map((u) => ({
-        account_id: newId_('acc_'), operator_id: target.operator.operator_id, username: u,
-        status: 'ACTIVE', created_at: iso, updated_at: iso,
+        account_id: newId_('acc_'), operator: target.operator.operator_name, operator_id: target.operator.operator_id,
+        username: u, status: 'ACTIVE', created_at: iso, updated_at: iso,
       })));
-      plan.reactivate.forEach((r) => plan.table.update(r, { status: 'ACTIVE', updated_at: iso }));
+      plan.reactivate.forEach((r) => plan.table.update(r, { status: 'ACTIVE', operator: target.operator.operator_name, updated_at: iso }));
+      // New accounts share the pending targets with everyone else.
+      rebalanceTargetsUnlocked_({ accounts: plan.table });
     } else {
-      plan.table.appendMany(plan.add.map((u) => ({
+      plan.table.appendMany(plan.add.map((u, i) => Object.assign({
         target_id: newId_('tgt_'), username: u, status: 'PENDING', updated_at: iso,
-      })));
+      }, assignmentFields_(plan.picks[i] || null))));
     }
     const summary = summarizeImport_(extracted, plan, target.tab, target.operator);
     summary.written = plan.add.length + plan.reactivate.length;
@@ -199,7 +217,7 @@ function importUsernames_(text, opts) {
 // open the spreadsheet's menu (editors) can reach these; the Web App can't.
 
 function menuImportCsv() {
-  const html = HtmlService.createHtmlOutputFromFile('ImportDialog').setWidth(520).setHeight(560);
+  const html = HtmlService.createHtmlOutputFromFile('ImportDialog').setWidth(560).setHeight(640);
   SpreadsheetApp.getUi().showModalDialog(html, 'Import usernames from CSV');
 }
 
@@ -216,7 +234,7 @@ function previewCsvImport(text, opts) {
   return runForDialog_(() => {
     const extracted = extractUsernamesFromCsv_(text, opts);
     const target = requireImportTarget_(opts);
-    return summarizeImport_(extracted, planImport_(target.tab, target.operator, extracted.usernames), target.tab, target.operator);
+    return summarizeImport_(extracted, planImport_(target.tab, target.operator, extracted.usernames, opts), target.tab, target.operator);
   });
 }
 

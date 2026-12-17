@@ -27,13 +27,24 @@
 
   <label for="tab">Add the usernames to</label>
   <select id="tab">
+    <option value="Targets">Targets tab (people to follow)</option>
     <option value="InstagramAccounts">InstagramAccounts tab (accounts an operator works from)</option>
-    <option value="Targets">Targets tab (people to reach out to)</option>
   </select>
 
   <div id="operator-wrap">
     <label for="operator">Operator who owns these accounts</label>
     <select id="operator"><option value="">Loading…</option></select>
+  </div>
+
+  <div id="split-wrap" class="hidden">
+    <div class="row">
+      <input type="checkbox" id="split" checked>
+      <label for="split">Split them evenly across every active Instagram account</label>
+    </div>
+    <div class="row">
+      <label for="goal">Daily follow goal per account (for the estimate)</label>
+      <input type="number" id="goal" min="1" max="500" value="50" style="width:70px">
+    </div>
   </div>
 
   <div class="row">
@@ -57,9 +68,9 @@
     function el(tag, text) { var e = document.createElement(tag); if (text !== undefined) e.textContent = text; return e; }
 
     function options() {
-      return { tab: $('tab').value, operatorId: $('tab').value === 'InstagramAccounts' ? $('operator').value : '', hasHeader: $('header').checked };
+      return { tab: $('tab').value, operatorId: $('tab').value === 'InstagramAccounts' ? $('operator').value : '', hasHeader: $('header').checked, split: $('split').checked };
     }
-    function key() { var o = options(); return [o.tab, o.operatorId, o.hasHeader, csvText ? csvText.length : 0].join('|'); }
+    function key() { var o = options(); return [o.tab, o.operatorId, o.hasHeader, o.split, csvText ? csvText.length : 0].join('|'); }
 
     function show(kind, nodes) {
       var box = $('result');
@@ -94,6 +105,17 @@
       if (!done && s.sampleAdd.length) nodes.push(list('First few to add:', s.sampleAdd.map(function (u) { return '@' + u; })));
       if (s.sampleInvalid.length) nodes.push(list('Skipped as invalid:', s.sampleInvalid.map(function (x) { return 'line ' + x.line + ': ' + x.value; })));
       if (s.sampleOtherOwner.length) nodes.push(list('Belong to another operator:', s.sampleOtherOwner.map(function (u) { return '@' + u; })));
+      if (s.tab === 'Targets' && s.split && s.split.length) {
+        var goal = Math.max(1, parseInt($('goal').value, 10) || 50);
+        var most = 0;
+        var rows = s.split.map(function (a) {
+          most = Math.max(most, a.pendingAfter);
+          return '@' + a.username + ' (' + a.operator_name + '): +' + a.add + ' \u2192 ' + a.pendingAfter + ' waiting';
+        });
+        nodes.push(list('Split across ' + s.split.length + ' account(s):', rows));
+        if (most) nodes.push(el('div', 'At ' + goal + ' follows per account per day (' + (goal * s.split.length) + ' per day in total), that\u2019s about ' + Math.ceil(most / goal) + ' day(s) of work.'));
+      }
+      if (s.unassigned) nodes.push(el('div', s.unassigned + ' target(s) won\u2019t be assigned to an account' + (s.split && s.split.length === 0 && $('split').checked ? ' because there are no active Instagram accounts yet.' : '.') + ' Any account can pick those up.'));
       return nodes;
     }
 
@@ -106,6 +128,7 @@
     function changed() {
       lastPreviewKey = null;
       $('operator-wrap').className = $('tab').value === 'InstagramAccounts' ? '' : 'hidden';
+      $('split-wrap').className = $('tab').value === 'Targets' ? '' : 'hidden';
       busy(false);
     }
 
@@ -122,7 +145,7 @@
       reader.onerror = function () { fail('Could not read that file.'); };
       reader.readAsText(f);
     });
-    ['tab', 'operator', 'header'].forEach(function (id) { $(id).addEventListener('change', function () { changed(); if (csvText) runPreview(); }); });
+    ['tab', 'operator', 'header', 'split', 'goal'].forEach(function (id) { $(id).addEventListener('change', function () { changed(); if (csvText) runPreview(); }); });
 
     function runPreview() {
       if (!csvText) return;

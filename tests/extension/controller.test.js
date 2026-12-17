@@ -104,6 +104,7 @@ describe('target workflow', () => {
     assert.equal(r.view.currentTarget, null);
     assert.equal(r.view.sync.pending, 0);
     assert.equal(r.view.selectedAccount.today.follows, 1);
+    assert.equal(r.view.selectedAccount.today.targetsLeft, 2, 'bravo and charlie are still in this account\u2019s list');
     assert.equal(r.view.recentFollows[0].sync, 'synced');
     assert.equal(h.rows('Targets')[0].status, 'FOLLOWED');
     assert.equal(h.rows('ActivityLog').length, 1);
@@ -157,12 +158,14 @@ describe('target workflow', () => {
     await c.handleAlarm(ALARMS.HEARTBEAT);
     let v = (await c.handleMessage({ type: 'getView' })).view;
     assert.equal(Date.parse(v.currentTarget.claim_expires_at), h.clock.now + 15 * 60000);
-    // Lose it: expire and let another operator take it.
+    // Lose it: the hold expires and the target ends up with another operator's account.
     h.advanceMinutes(20);
     const op2 = h.g.addOperator_('Bri');
     const bri = h.client(op2);
     const acc = bri('registerAccount', { username: 'mugen_bri' }).data.account;
-    bri('claimNext', { account_id: acc.account_id });
+    const tg = h.sheet('Targets');
+    tg.data[1][tg.data[0].indexOf('assigned_account_id')] = acc.account_id; // e.g. owner reassigned it
+    assert.equal(bri('claimNext', { account_id: acc.account_id }).data.target.username, 'alpha');
     await c.handleAlarm(ALARMS.HEARTBEAT);
     v = (await c.handleMessage({ type: 'getView' })).view;
     assert.equal(v.currentTarget, null);

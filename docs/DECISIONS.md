@@ -35,5 +35,11 @@ Usernames are imported from the spreadsheet menu (an Apps Script dialog), becaus
 ### 11. No VPN step; plain-language save status
 Operators open the extension in a browser that is already on a VPN, so the VPN reminder and checkbox were removed and Start session is one click. The UI says "saved", "waiting to save" and "Update now" instead of "sync". The Today tab's recent list is per account ("Recently followed on @account") and shows follows only, so one account's activity never appears under another.
 
-### 12. Out of scope (v2.1)
+### 12. Show names, keep ids hidden
+The owner asked for names instead of ids in the sheet. Names can change and could repeat, so ids remain the keys in hidden columns and names are written next to them (and rewritten on rename). Operator names are required to be unique so the visible names are never ambiguous.
+
+### 13. Targets are split per Instagram account
+Each target is assigned to one active account so every account has its own daily list (N accounts × goal per day per operator). Assignment is balanced on import and rebalanced automatically — moving only pending targets, as few as possible — when the set of active accounts changes. Accounts don't take each other's targets; ownerless targets are shared so nothing gets stuck.
+
+### 14. Out of scope (v2.1)
 The discount follow-up feature, any automated following/messaging, randomized timing, and anything aimed at Instagram's anti-abuse systems.

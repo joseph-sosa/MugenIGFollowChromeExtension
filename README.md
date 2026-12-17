@@ -41,7 +41,7 @@ MugenIGFollowChromeExtension/
 ├── apps-script/               Google Apps Script API (bound to the sheet)
 │   ├── appsscript.json
 │   ├── .clasp.json.example
-│   └── src/                   Config, Validation, Sheets, Auth, Api, Code, Setup,
+│   └── src/                   Config, Validation, Sheets, Auth, Api, Code, Setup, Assign,
 │                              Import + ImportDialog.html (CSV importer)
 ├── config/
 │   └── operator-config.example.json   Template for an operator's settings file
@@ -62,9 +62,11 @@ The script creates four tabs with these columns (you may add extra columns of yo
 | Tab | Columns |
 | --- | --- |
 | Operators | operator_id, operator_name, status, created_at, updated_at |
-| InstagramAccounts | account_id, operator_id, username, status, created_at, updated_at |
-| Targets | target_id, username, status, claimed_by, claimed_at, claim_expires_at, updated_at |
-| ActivityLog | activity_id, operator_id, account_id, target_id, activity_type, activity_status, created_at, notes |
+| InstagramAccounts | account_id, **operator** (name), username, status, created_at, updated_at · *hidden:* operator_id |
+| Targets | target_id, username, status, **assigned_account**, **assigned_operator**, **claimed_by** (name), claimed_at, claim_expires_at, updated_at · *hidden:* assigned_account_id, claimed_by_id |
+| ActivityLog | activity_id, **operator**, **account**, **target** (names/usernames), activity_type, activity_status, created_at, notes · *hidden:* operator_id, account_id, target_id |
+
+The sheet shows names and usernames instead of ids. The real ids are kept in hidden columns at the end of each tab (right-click a column header → *Unhide* to see them): they're what links the tabs together, so renaming an operator or an account never breaks anything — the script rewrites the names everywhere. Operator names must be unique. If you edit a name by hand, run **Mugen IG Follow → Refresh names**.
 
 Target statuses: `PENDING`, `CLAIMED`, `FOLLOWED`, `SKIPPED`, `ERROR`.
 Activity status: `COMPLETED` (operator confirmed it in the target workflow), `ATTEMPTED` (tried but hit a problem), `RECORDED` (logged manually by the operator).
@@ -75,7 +77,7 @@ Activity status: `COMPLETED` (operator confirmed it in the target workflow), `AT
 
 1. In the sheet: **Extensions → Apps Script**. Name the project **Mugen IG Follow API**.
 2. **Project Settings** (gear) → tick **Show "appsscript.json" manifest file in editor**. Open `appsscript.json` and replace its contents with [`apps-script/appsscript.json`](apps-script/appsscript.json). Change `timeZone` if you're not on US Central time — it decides when "today" starts for daily totals.
-3. Delete the default `Code.gs`. For each `.js` file in [`apps-script/src/`](apps-script/src) create a script file with the same name (`Config`, `Validation`, `Sheets`, `Auth`, `Api`, `Code`, `Setup`, `Import`) and paste its contents. Then **＋ → HTML**, name it `ImportDialog`, and paste in `ImportDialog.html`. Click **Save**.
+3. Delete the default `Code.gs`. For each `.js` file in [`apps-script/src/`](apps-script/src) create a script file with the same name (`Config`, `Validation`, `Sheets`, `Auth`, `Api`, `Code`, `Setup`, `Import`, `Assign`) and paste its contents. Then **＋ → HTML**, name it `ImportDialog`, and paste in `ImportDialog.html`. Click **Save**.
 4. Go back to the sheet and reload it. A **Mugen IG Follow** menu appears (it can take a few seconds).
 5. **Mugen IG Follow → Set up sheets**. Google asks you to authorize the script the first time — it only requests access to *this* spreadsheet, its menus and its triggers.
 6. **Mugen IG Follow → Install automatic claim cleanup** (returns abandoned targets to the queue every 15 minutes).
@@ -88,7 +90,7 @@ Alternatively, use [clasp](https://github.com/google/clasp): copy `apps-script/.
 2. **Execute as: Me**. **Who has access: Anyone**. (Why "Anyone" is acceptable and what it means: [docs/SECURITY.md](docs/SECURITY.md).)
 3. **Deploy**, then copy the **Web app URL** (ends in `/exec`).
 
-**After changing the code later:** Deploy → Manage deployments → ✏️ edit → Version: **New version** → Deploy. This keeps the same URL, so operators don't have to change anything.
+**After changing the code later:** paste the changed files, then run **Mugen IG Follow → Set up sheets** (it upgrades older sheets: adds the name columns, moves ids into hidden columns, fills in names and splits pending targets — it never deletes data). Then Deploy → Manage deployments → ✏️ edit → Version: **New version** → Deploy. This keeps the same URL, so operators don't have to change anything.
 
 ### Optional script properties
 
@@ -111,11 +113,21 @@ Instead of pasting names one by one, use **Mugen IG Follow → Import usernames 
 
 1. Choose the `.csv` file. It should have one username per row; a header row such as `login` or `username` is detected and skipped (untick **First row is a header** if your file has none). If the file has several columns, the one with a username-style header is used, otherwise the first.
 2. Choose where the names go:
-   - **InstagramAccounts:** pick the operator who owns these accounts. Each row gets an `account_id`, that `operator_id`, and `ACTIVE`, so it shows up in that operator's extension right away.
-   - **Targets:** rows get a `target_id` and `PENDING`, ready to be claimed.
-3. The dialog shows what will happen: how many names are new, already in the tab, repeated in the file, registered to another operator, or not valid usernames. Then press **Import**.
+   - **Targets** (people to follow): rows get a `target_id` and `PENDING`. With **Split them evenly across every active Instagram account** ticked (the default), each new target is assigned to an account — see below.
+   - **InstagramAccounts:** pick the operator who owns these accounts. Each row gets an `account_id`, that operator, and `ACTIVE`, so it shows up in that operator's extension right away.
+3. The dialog shows what will happen: how many names are new, already in the tab, repeated in the file, registered to another operator, or not valid usernames — and for Targets, how many each account gets and roughly how many days of work that is at your daily goal. Then press **Import**.
 
 Importing the same file twice adds nothing new. Up to 20,000 rows (5 MB) per file; all new rows are written in one batch.
+
+### How targets are split across accounts
+
+Every **ACTIVE** Instagram account of every **ACTIVE** operator gets its own list of targets, shown in the `assigned_account` / `assigned_operator` columns. With Z targets and N accounts in total, each account gets about Z ÷ N (for example 1,000 targets over 2 operators × 3 accounts = about 167 each; at 50 follows per account per day that's 300 a day in total, about 4 days).
+
+- New targets always go to the accounts with the fewest waiting, so later imports keep things even.
+- When an account is added, paused, resumed or removed, or an operator is disabled or re-enabled, **pending** targets are re-split automatically with as few moves as possible. Targets being worked on or already finished never move.
+- **Get next target** gives an account its own targets first. Targets with no active owner (pasted by hand, or left over from a paused account) can be picked up by any account. An account never takes another active account's targets.
+- **Mugen IG Follow → Split targets evenly across accounts** re-splits on demand and shows the totals per account.
+- The extension shows how many targets are left in the selected account's list.
 
 ## 3. Add operators
 

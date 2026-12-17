@@ -9,6 +9,8 @@ function onOpen() {
     .addItem('Set up sheets', 'menuSetupSheets')
     .addItem('Check targets', 'menuCheckTargets')
     .addItem('Import usernames from CSV…', 'menuImportCsv')
+    .addItem('Split targets evenly across accounts', 'menuRebalanceTargets')
+    .addItem('Refresh names', 'menuRefreshNames')
     .addSeparator()
     .addItem('Add operator…', 'menuAddOperator')
     .addItem('Reset operator access key…', 'menuResetOperatorKey')
@@ -22,7 +24,14 @@ function onOpen() {
 
 // ------------------------------------------------------------------ setup
 
-/** Creates any missing tabs/columns. Safe to run repeatedly; never deletes data. */
+/**
+ * Creates or upgrades the four tabs. Safe to run repeatedly; never deletes data.
+ *   1. creates missing tabs and columns
+ *   2. migrates older sheets (Targets.claimed_by used to hold operator ids)
+ *   3. puts columns in the standard order (your own extra columns go last)
+ *   4. hides the *_id link columns and fills every readable name column
+ *   5. splits pending targets across active accounts
+ */
 function setupSheets_() {
   const ss = getSpreadsheet_();
   const report = [];
@@ -41,12 +50,75 @@ function setupSheets_() {
       sheet.getRange(1, start, 1, missing.length).setValues([missing]);
       report.push(`Added columns to "${name}": ${missing.join(', ')}.`);
     }
-    sheet.setFrozenRows(1);
-    sheet.getRange(1, 1, 1, sheet.getLastColumn()).setFontWeight('bold');
-    // Store everything as plain text so Sheets never reformats ids or timestamps.
-    sheet.getRange(1, 1, sheet.getMaxRows(), sheet.getLastColumn()).setNumberFormat('@');
+  });
+
+  withLock_(() => {
+    const moved = migrateClaimedByIds_(ss.getSheetByName(SHEETS.TARGETS));
+    if (moved) report.push(`Moved ${moved} operator id(s) from Targets.claimed_by to the hidden claimed_by_id column.`);
+    Object.keys(HEADERS).forEach((name) => {
+      const sheet = ss.getSheetByName(name);
+      if (orderColumns_(sheet, HEADERS[name])) report.push(`Arranged the columns in "${name}".`);
+      formatSheet_(sheet, name);
+    });
+    const names = refreshDisplayNamesUnlocked_();
+    if (names) report.push(`Filled in ${names} name cell(s).`);
+    const split = rebalanceTargetsUnlocked_();
+    if (split.moved) report.push(`Assigned ${split.moved} pending target(s) across ${split.accounts} active account(s).`);
   });
   return report.length ? report : ['All tabs and columns were already in place.'];
+}
+
+/** Older versions stored operator ids in Targets.claimed_by. Move them to claimed_by_id. */
+function migrateClaimedByIds_(sheet) {
+  const width = sheet.getLastColumn();
+  const header = sheet.getRange(1, 1, 1, width).getValues()[0].map((h) => String(h).trim());
+  const by = header.indexOf('claimed_by');
+  const byId = header.indexOf('claimed_by_id');
+  const last = sheet.getLastRow();
+  if (by === -1 || byId === -1 || last < 2) return 0;
+  const data = sheet.getRange(2, 1, last - 1, width).getValues();
+  let moved = 0;
+  data.forEach((row) => {
+    const v = String(row[by]).trim();
+    if (/^op_[a-f0-9]{16}$/.test(v) && !String(row[byId]).trim()) {
+      row[byId] = v;
+      moved++;
+    }
+  });
+  if (moved) sheet.getRange(2, byId + 1, data.length, 1).setValues(data.map((r) => [r[byId]]));
+  return moved;
+}
+
+/** Rewrites the tab so its columns follow `order`; unknown columns keep their order after. */
+function orderColumns_(sheet, order) {
+  const width = sheet.getLastColumn();
+  const last = Math.max(sheet.getLastRow(), 1);
+  const data = sheet.getRange(1, 1, last, width).getValues();
+  const header = data[0].map((h) => String(h).trim());
+  const wanted = order.filter((h) => header.indexOf(h) !== -1);
+  const extras = header.map((h, i) => i).filter((i) => order.indexOf(header[i]) === -1 && header[i] !== '');
+  const indexes = wanted.map((h) => header.indexOf(h)).concat(extras);
+  if (indexes.length === width && indexes.every((v, i) => v === i)) return false;
+  const out = data.map((row) => {
+    const r = indexes.map((i) => row[i]);
+    while (r.length < width) r.push('');
+    return r;
+  });
+  sheet.getRange(1, 1, last, width).setValues(out);
+  return true;
+}
+
+function formatSheet_(sheet, name) {
+  const width = sheet.getLastColumn();
+  sheet.setFrozenRows(1);
+  sheet.getRange(1, 1, 1, width).setFontWeight('bold');
+  // Store everything as plain text so Sheets never reformats ids or timestamps.
+  sheet.getRange(1, 1, sheet.getMaxRows(), width).setNumberFormat('@');
+  const header = sheet.getRange(1, 1, 1, width).getValues()[0].map((h) => String(h).trim());
+  header.forEach((h, i) => {
+    if (HIDDEN_COLUMNS[name].indexOf(h) !== -1) sheet.hideColumns(i + 1);
+    else if (HEADERS[name].indexOf(h) !== -1) sheet.showColumns(i + 1);
+  });
 }
 
 function menuSetupSheets() {
@@ -106,6 +178,7 @@ function addOperator_(name) {
   if (!clean) throw new ApiError('BAD_REQUEST', 'Enter a name for the operator.');
   return withLock_(() => {
     const table = new Table(SHEETS.OPERATORS);
+    requireUniqueOperatorName_(table, clean, null);
     const iso = now_().toISOString();
     const operatorId = 'op_' + Utilities.getUuid().replace(/-/g, '').slice(0, 16);
     table.append({ operator_id: operatorId, operator_name: clean, status: 'ACTIVE', created_at: iso, updated_at: iso });
@@ -124,9 +197,11 @@ function setOperatorStatus_(operatorId, status) {
       revokeOperatorToken_(operatorId);
       const targets = new Table(SHEETS.TARGETS);
       const iso = now_().toISOString();
-      targets.filter((t) => t.status === 'CLAIMED' && t.claimed_by === operatorId)
+      targets.filter((t) => t.status === 'CLAIMED' && t.claimed_by_id === operatorId)
         .forEach((t) => releaseTargetRow_(targets, t, iso));
     }
+    // Their accounts stop (or start) receiving targets.
+    rebalanceTargetsUnlocked_({ operators: table });
     return row;
   });
 }
@@ -226,4 +301,20 @@ function menuInstallTriggers() {
     .forEach((t) => ScriptApp.deleteTrigger(t));
   ScriptApp.newTrigger('scheduledReleaseExpiredClaims').timeBased().everyMinutes(15).create();
   SpreadsheetApp.getUi().alert('Expired claims will now be released automatically every 15 minutes.');
+}
+
+// ------------------------------------------------------- split and names
+
+function menuRebalanceTargets() {
+  const r = withLock_(() => rebalanceTargetsUnlocked_());
+  const ui = SpreadsheetApp.getUi();
+  if (!r.accounts) { ui.alert('There are no active Instagram accounts to split targets across yet.'); return; }
+  const lines = [`${r.pending} pending target(s) across ${r.accounts} active account(s). ${r.moved} moved.`, '']
+    .concat(r.perAccount.map((a) => `@${a.username} (${a.operator_name}): ${a.pending}`));
+  ui.alert('Targets split', lines.join('\n'), ui.ButtonSet.OK);
+}
+
+function menuRefreshNames() {
+  const n = withLock_(() => refreshDisplayNamesUnlocked_());
+  SpreadsheetApp.getUi().alert(n ? `Updated ${n} name cell(s).` : 'All names were already up to date.');
 }

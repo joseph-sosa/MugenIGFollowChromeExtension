@@ -113,7 +113,9 @@ export function createController({ store, callApi, alarms, now = () => Date.now(
     const server = (s.serverCounts.localDay === today && s.serverCounts.counts[accountId]) || { follows: 0, skips: 0, attempted: 0, recorded: 0, total: 0 };
     const pending = s.outbox.filter((i) => i.account_id === accountId && localDayKey(i.createdAt) === today);
     const pendingFollows = pending.filter(isFollow).length;
+    const left = (s.serverCounts.targetsLeft || {})[accountId];
     return {
+      targetsLeft: typeof left === 'number' ? left : null,
       syncedFollows: server.follows,
       pendingFollows,
       follows: server.follows + pendingFollows,
@@ -276,7 +278,7 @@ export function createController({ store, callApi, alarms, now = () => Date.now(
       selectedAccountId,
       currentTarget,
       claimTtlMinutes: data.claimTtlMinutes || s.claimTtlMinutes,
-      serverCounts: { localDay: localDayKey(now()), serverDay: data.today || null, counts: data.todayCounts || {} },
+      serverCounts: { localDay: localDayKey(now()), serverDay: data.today || null, counts: data.todayCounts || {}, targetsLeft: data.targetsLeft || {} },
     };
     await commit(s, patch);
   }
