@@ -66,6 +66,7 @@ function handleRequest_(req) {
     throw new ApiError('BAD_REQUEST', 'Unknown action.');
   }
   const operator = authenticate_(req);
+  ensureSchema_(); // upgrades the tabs once after a deploy that changed the layout
   const payload = req.payload && typeof req.payload === 'object' && !Array.isArray(req.payload) ? req.payload : {};
   return table[action](operator, payload);
 }

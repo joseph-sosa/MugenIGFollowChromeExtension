@@ -59,6 +59,14 @@ Error codes: `BAD_REQUEST`, `UNAUTHORIZED`, `FORBIDDEN`, `NOT_FOUND`, `CONFLICT`
 
 Each tab shows readable names (`operator`, `account`, `target`, `claimed_by`, `assigned_*`) and keeps the ids that link the tabs in hidden `*_id` columns. All logic uses the ids; names are copies written alongside them and refreshed after renames (operator names are unique). "Set up sheets" migrates older sheets: it moves operator ids out of `Targets.claimed_by` into `claimed_by_id`, puts columns in the standard order (extra owner columns go last), hides the id columns and fills in the names.
 
+## Automatic upgrades
+
+`SCHEMA_VERSION` (Config.js) is bumped whenever `HEADERS` change. `ensureSchema_()` compares it with the `SCHEMA_VERSION` script property and, if it is behind, runs `setupSheets_()` under the script lock (which records the new version). It runs after authentication on every API request, in `onOpen`, and in the claim-cleanup trigger; when nothing is needed it costs one property read.
+
+## Deployment
+
+`npm run deploy` (scripts/deploy.js) runs the tests, then clasp: `push --force` from `apps-script/` (`.clasp.json` has `rootDir: "src"`, so remote file names match the editor) and `update-deployment <id>`, which creates a version and repoints the existing deployment. The script and deployment ids live in git-ignored `apps-script/.clasp.json` and `apps-script/.deployment.json`.
+
 ## Target assignment
 
 Targets carry `assigned_account_id`. Accounts that can receive targets are `ACTIVE` and belong to an `ACTIVE` operator. Imports assign each new target to the account with the fewest open targets. Rebalancing (on account add/pause/resume/remove, operator disable/enable, account import, and from the menu) gives each account ⌊P/N⌋ or ⌈P/N⌉ of the P pending targets, keeping existing assignments where possible. `getState` returns `targetsLeft` per account.

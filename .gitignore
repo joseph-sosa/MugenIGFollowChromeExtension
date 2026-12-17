@@ -15,6 +15,7 @@ coverage/
 config/*.local.json
 *.operator-config.json
 apps-script/.clasp.json
+apps-script/.deployment.json
 .clasp.json
 .clasprc.json
 

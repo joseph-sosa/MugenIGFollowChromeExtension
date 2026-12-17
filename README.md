@@ -39,15 +39,16 @@ MugenIGFollowChromeExtension/
 │       ├── options/           Settings page
 │       └── ui/                Shared styles and DOM helpers
 ├── apps-script/               Google Apps Script API (bound to the sheet)
-│   ├── appsscript.json
-│   ├── .clasp.json.example
-│   └── src/                   Config, Validation, Sheets, Auth, Api, Code, Setup, Assign,
-│                              Import + ImportDialog.html (CSV importer)
+│   ├── .clasp.json.example    Copy to .clasp.json (git-ignored) for npm run deploy
+│   └── src/                   appsscript.json + Config, Validation, Sheets, Auth, Api,
+│                              Code, Setup, Assign, Import + ImportDialog.html
 ├── config/
 │   └── operator-config.example.json   Template for an operator's settings file
 ├── docs/
-├── scripts/check-syntax.js    `npm run check` — parses every source file
-├── tests/                     Node tests (no dependencies): API, CSV import, extension logic
+├── scripts/
+│   ├── deploy.js              `npm run deploy` — test, upload, publish a new Web App version
+│   └── check-syntax.js        `npm run check` — parses every source file
+├── tests/                     Node tests: API, CSV import, splitting, upgrades, extension logic
 ├── package.json
 └── README.md
 ```
@@ -76,13 +77,13 @@ Activity status: `COMPLETED` (operator confirmed it in the target workflow), `AT
 ### Copy the code (no tools needed)
 
 1. In the sheet: **Extensions → Apps Script**. Name the project **Mugen IG Follow API**.
-2. **Project Settings** (gear) → tick **Show "appsscript.json" manifest file in editor**. Open `appsscript.json` and replace its contents with [`apps-script/appsscript.json`](apps-script/appsscript.json). Change `timeZone` if you're not on US Central time — it decides when "today" starts for daily totals.
+2. **Project Settings** (gear) → tick **Show "appsscript.json" manifest file in editor**. Open `appsscript.json` and replace its contents with [`apps-script/src/appsscript.json`](apps-script/src/appsscript.json). Change `timeZone` if you're not on US Central time — it decides when "today" starts for daily totals.
 3. Delete the default `Code.gs`. For each `.js` file in [`apps-script/src/`](apps-script/src) create a script file with the same name (`Config`, `Validation`, `Sheets`, `Auth`, `Api`, `Code`, `Setup`, `Import`, `Assign`) and paste its contents. Then **＋ → HTML**, name it `ImportDialog`, and paste in `ImportDialog.html`. Click **Save**.
 4. Go back to the sheet and reload it. A **Mugen IG Follow** menu appears (it can take a few seconds).
 5. **Mugen IG Follow → Set up sheets**. Google asks you to authorize the script the first time — it only requests access to *this* spreadsheet, its menus and its triggers.
 6. **Mugen IG Follow → Install automatic claim cleanup** (returns abandoned targets to the queue every 15 minutes).
 
-Alternatively, use [clasp](https://github.com/google/clasp): copy `apps-script/.clasp.json.example` to `apps-script/.clasp.json` (git-ignored), put in your script ID, then `npx @google/clasp login` and `npx @google/clasp push`.
+After the first setup you never need to paste files again — see [Deploying Apps Script changes](#deploying-apps-script-changes).
 
 ### Deploy the Web App
 
@@ -90,7 +91,22 @@ Alternatively, use [clasp](https://github.com/google/clasp): copy `apps-script/.
 2. **Execute as: Me**. **Who has access: Anyone**. (Why "Anyone" is acceptable and what it means: [docs/SECURITY.md](docs/SECURITY.md).)
 3. **Deploy**, then copy the **Web app URL** (ends in `/exec`).
 
-**After changing the code later:** paste the changed files, then run **Mugen IG Follow → Set up sheets** (it upgrades older sheets: adds the name columns, moves ids into hidden columns, fills in names and splits pending targets — it never deletes data). Then Deploy → Manage deployments → ✏️ edit → Version: **New version** → Deploy. This keeps the same URL, so operators don't have to change anything.
+### Deploying Apps Script changes
+
+`npm run deploy` runs the tests, uploads every file in `apps-script/src/` to your Apps Script project ([clasp](https://github.com/google/clasp) `push`), and publishes it as a new version of your existing Web App deployment — the `/exec` URL stays the same, so operators don't change anything. If the tests fail, nothing is uploaded.
+
+One-time setup on your computer:
+
+1. Turn on **Google Apps Script API** at <https://script.google.com/home/usersettings>.
+2. `npm install`, then `npx clasp login` — a browser window opens; sign in with the Google account that owns the script and allow access.
+3. Copy `apps-script/.clasp.json.example` to `apps-script/.clasp.json` and paste your **Script ID** (Apps Script → Project Settings → IDs).
+4. `npm run deploy -- --setup` — finds your Web App deployment and saves its id to `apps-script/.deployment.json`.
+
+`.clasp.json`, `.deployment.json` and clasp's login file stay on your computer (git-ignored). Other commands: `npm run deploy:push` uploads without publishing; `npm run deploy -- --skip-tests` skips the tests.
+
+**The sheet upgrades itself.** When a release changes the sheet layout, the first request from the extension (or the owner opening the sheet) runs the same upgrade as **Mugen IG Follow → Set up sheets**: it adds new columns, moves ids into hidden columns, fills in names and splits pending targets. It never deletes data, and the menu item is still there if you want to run it by hand.
+
+**The first `npm run deploy` replaces every file in the Apps Script project** with the files from `apps-script/src/` (that's how clasp works). If you added your own script files in the editor, copy them into `apps-script/src/` first.
 
 ### Optional script properties
 
@@ -99,7 +115,7 @@ Project Settings → Script Properties:
 | Property | Default | Meaning |
 | --- | --- | --- |
 | `CLAIM_TTL_MINUTES` | 15 | How long a target stays held without a heartbeat (2–240). |
-| `SPREADSHEET_ID` | (bound sheet) | Only if the script is *not* bound to the sheet. Also change the scope `spreadsheets.currentonly` to `spreadsheets` in `appsscript.json`. |
+| `SPREADSHEET_ID` | (bound sheet) | Only if the script is *not* bound to the sheet. Also change the scope `spreadsheets.currentonly` to `spreadsheets` in `apps-script/src/appsscript.json`. |
 
 `OPKEY_…` properties are created by the menu — don't edit them by hand.
 

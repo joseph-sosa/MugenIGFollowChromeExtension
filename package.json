@@ -5,10 +5,16 @@
   "description": "Chrome extension + Google Apps Script API for coordinating Mugen Instagram outreach via a shared Google Sheet.",
   "type": "module",
   "engines": {
-    "node": ">=18"
+    "node": ">=22"
   },
   "scripts": {
     "test": "node --test \"tests/**/*.test.js\"",
-    "check": "node scripts/check-syntax.js"
+    "check": "node scripts/check-syntax.js",
+    "deploy": "node scripts/deploy.js",
+    "deploy:push": "node scripts/deploy.js --push-only",
+    "clasp": "clasp --project apps-script"
+  },
+  "devDependencies": {
+    "@google/clasp": "3.4.1"
   }
 }

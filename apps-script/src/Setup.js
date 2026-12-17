@@ -4,6 +4,11 @@
  */
 
 function onOpen() {
+  try {
+    ensureSchema_();
+  } catch (err) {
+    console.error('Automatic sheet upgrade on open failed: ' + (err && err.message));
+  }
   SpreadsheetApp.getUi()
     .createMenu('Mugen IG Follow')
     .addItem('Set up sheets', 'menuSetupSheets')
@@ -34,25 +39,27 @@ function onOpen() {
  */
 function setupSheets_() {
   const ss = getSpreadsheet_();
-  const report = [];
-  Object.keys(HEADERS).forEach((name) => {
-    let sheet = ss.getSheetByName(name);
-    if (!sheet) {
-      sheet = ss.insertSheet(name);
-      report.push(`Created tab "${name}".`);
-    }
-    const width = Math.max(sheet.getLastColumn(), 1);
-    const current = sheet.getRange(1, 1, 1, width).getValues()[0].map((h) => String(h).trim());
-    const missing = HEADERS[name].filter((h) => current.indexOf(h) === -1);
-    if (missing.length) {
-      const empty = current.every((h) => h === '');
-      const start = empty ? 1 : current.length + 1;
-      sheet.getRange(1, start, 1, missing.length).setValues([missing]);
-      report.push(`Added columns to "${name}": ${missing.join(', ')}.`);
-    }
-  });
+  // Everything runs under the script lock so two upgrades (e.g. two requests
+  // right after a deploy) can never add the same column twice.
+  return withLock_(() => {
+    const report = [];
+    Object.keys(HEADERS).forEach((name) => {
+      let sheet = ss.getSheetByName(name);
+      if (!sheet) {
+        sheet = ss.insertSheet(name);
+        report.push(`Created tab "${name}".`);
+      }
+      const width = Math.max(sheet.getLastColumn(), 1);
+      const current = sheet.getRange(1, 1, 1, width).getValues()[0].map((h) => String(h).trim());
+      const missing = HEADERS[name].filter((h) => current.indexOf(h) === -1);
+      if (missing.length) {
+        const empty = current.every((h) => h === '');
+        const start = empty ? 1 : current.length + 1;
+        sheet.getRange(1, start, 1, missing.length).setValues([missing]);
+        report.push(`Added columns to "${name}": ${missing.join(', ')}.`);
+      }
+    });
 
-  withLock_(() => {
     const moved = migrateClaimedByIds_(ss.getSheetByName(SHEETS.TARGETS));
     if (moved) report.push(`Moved ${moved} operator id(s) from Targets.claimed_by to the hidden claimed_by_id column.`);
     Object.keys(HEADERS).forEach((name) => {
@@ -64,8 +71,21 @@ function setupSheets_() {
     if (names) report.push(`Filled in ${names} name cell(s).`);
     const split = rebalanceTargetsUnlocked_();
     if (split.moved) report.push(`Assigned ${split.moved} pending target(s) across ${split.accounts} active account(s).`);
+    PropertiesService.getScriptProperties().setProperty('SCHEMA_VERSION', String(SCHEMA_VERSION));
+    return report.length ? report : ['All tabs and columns were already in place.'];
   });
-  return report.length ? report : ['All tabs and columns were already in place.'];
+}
+
+/**
+ * Upgrades the sheet if it was set up by an older version of the code.
+ * Cheap when nothing is needed (one property read). Called at the start of
+ * every API request, when the sheet is opened, and by the cleanup trigger.
+ */
+function ensureSchema_() {
+  const current = parseInt(PropertiesService.getScriptProperties().getProperty('SCHEMA_VERSION'), 10) || 0;
+  if (current >= SCHEMA_VERSION) return false;
+  setupSheets_();
+  return true;
 }
 
 /** Older versions stored operator ids in Targets.claimed_by. Move them to claimed_by_id. */
@@ -284,6 +304,7 @@ function releaseExpiredClaims_() {
 /** Time-driven trigger entry point (installed by menuInstallTriggers). */
 function scheduledReleaseExpiredClaims() {
   try {
+    ensureSchema_();
     releaseExpiredClaims_();
   } catch (err) {
     console.error('releaseExpiredClaims failed: ' + (err && err.message));

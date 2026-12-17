@@ -8,6 +8,15 @@
 
 const API_VERSION = '1';
 
+/**
+ * Sheet layout version. Bump it whenever HEADERS change: the first request
+ * (or the owner opening the sheet) after a deploy then upgrades the tabs
+ * automatically via setupSheets_, so nobody has to run "Set up sheets".
+ *   1 — original layout
+ *   2 — readable name columns, hidden *_id columns, target assignment
+ */
+const SCHEMA_VERSION = 2;
+
 const SHEETS = {
   OPERATORS: 'Operators',
   ACCOUNTS: 'InstagramAccounts',

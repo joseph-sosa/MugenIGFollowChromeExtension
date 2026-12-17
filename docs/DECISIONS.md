@@ -41,5 +41,8 @@ The owner asked for names instead of ids in the sheet. Names can change and coul
 ### 13. Targets are split per Instagram account
 Each target is assigned to one active account so every account has its own daily list (N accounts × goal per day per operator). Assignment is balanced on import and rebalanced automatically — moving only pending targets, as few as possible — when the set of active accounts changes. Accounts don't take each other's targets; ownerless targets are shared so nothing gets stuck.
 
-### 14. Out of scope (v2.1)
+### 14. Deploy with clasp; sheets upgrade themselves
+Copying files into the editor and redeploying by hand was slow and easy to get wrong. `npm run deploy` uploads with clasp and updates the existing deployment (same URL). Sheet layout changes are applied by the code itself on first use (`ensureSchema_`), so a deploy never leaves the API facing an old sheet. clasp is pinned to an exact version because its command names changed between major versions.
+
+### 15. Out of scope (v2.1)
 The discount follow-up feature, any automated following/messaging, randomized timing, and anything aimed at Instagram's anti-abuse systems.
