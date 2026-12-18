@@ -510,13 +510,13 @@ describe('sync + claim in one request', () => {
 describe('reserve claims and cheap reads', () => {
   test('want=2 holds the profile plus one reserve; asking again reuses them', () => {
     const { h, alex, accA } = setup();
-    h.addTargets(['p_one', 'p_two', 'p_three']);
+    h.addTargets(['p_one', 'p_two', 'p_three', 'p_four', 'p_five', 'p_six', 'p_seven']);
     const r = alex('claimNext', { account_id: accA.account_id, want: 2 }).data;
     assert.deepEqual(r.targets.map((t) => t.username), ['p_one', 'p_two']);
     const again = alex('claimNext', { account_id: accA.account_id, want: 2 }).data;
     assert.equal(again.reused, true);
     assert.deepEqual(again.targets.map((t) => t.username), ['p_one', 'p_two']);
-    assert.equal(alex('claimNext', { account_id: accA.account_id, want: 9 }).data.targets.length, 2, 'capped at two');
+    assert.equal(alex('claimNext', { account_id: accA.account_id, want: 9 }).data.targets.length, 5, 'capped at five');
   });
 
   test('sync can release, save and top up in one request', () => {

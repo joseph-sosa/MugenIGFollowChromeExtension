@@ -111,14 +111,16 @@ describe('target workflow', () => {
     assert.ok(!alarms.map.has(ALARMS.HEARTBEAT));
   });
 
-  test('double-clicking "Get next target" shows one profile and holds one reserve, no more', async () => {
+  test('double-clicking "Get next target" shows one profile and fills the reserve, no more', async () => {
     const { h, c } = await ready();
     await c.handleMessage({ type: 'startSession' });
     const [a, b] = await Promise.all([c.handleMessage({ type: 'claimNext' }), c.handleMessage({ type: 'claimNext' })]);
     assert.equal(a.view.currentTarget.target_id, b.view.currentTarget.target_id);
     await c.whenIdle();
     const v = (await c.handleMessage({ type: 'getView' })).view;
-    assert.equal(h.rows('Targets').filter((t) => t.status === 'CLAIMED').length, 2, 'profile on screen + reserve');
+    // Only three targets exist: the one on screen and the other two in reserve, each held once.
+    assert.equal(h.rows('Targets').filter((t) => t.status === 'CLAIMED').length, 3, 'profile on screen + reserve');
+    assert.equal(v.reserveCount, 2);
     assert.notEqual(v.upNext.username, v.currentTarget.username);
   });
 
@@ -137,7 +139,7 @@ describe('target workflow', () => {
   test('pausing hands the profile and the reserve back to the queue', async () => {
     const { h, c } = await ready();
     await settle(c, { type: 'startSession', next: true });
-    assert.equal(h.rows('Targets').filter((t) => t.status === 'CLAIMED').length, 2);
+    assert.equal(h.rows('Targets').filter((t) => t.status === 'CLAIMED').length, 3);
     const r = await c.handleMessage({ type: 'pauseSession' });
     assert.equal(r.view.currentTarget, null, 'instant on screen');
     await c.whenIdle();

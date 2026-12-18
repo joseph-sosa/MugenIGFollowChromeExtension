@@ -158,8 +158,8 @@ function heldClaims_(rows, operator, nowMs) {
 }
 
 /**
- * Makes sure the operator holds `want` claims (1 or 2): the profile on screen
- * plus one ready to go, so the next profile appears instantly. Caller holds
+ * Makes sure the operator holds `want` claims (1 to MAX_HELD_CLAIMS): the
+ * profile on screen plus a few ready to go, so the next profile appears instantly. Caller holds
  * the lock. Returns all held targets, oldest first.
  */
 function claimNextCore_(operator, account, ctx, wantRaw, avoidRaw) {
@@ -255,7 +255,7 @@ function apiHeartbeat_(operator, p) {
     const changes = { status: 'CLAIMED', claimed_by: operator.operator_name, claimed_by_id: operator.operator_id, claim_expires_at: expires, updated_at: iso };
     if (!mineStill) changes.claimed_at = iso;
     table.update(t, changes);
-    // Keep the profile waiting in reserve held too.
+    // Keep the profiles waiting in reserve held too.
     table.filter((r) => r !== t && r.status === 'CLAIMED' && r.claimed_by_id === operator.operator_id)
       .forEach((r) => table.update(r, { claim_expires_at: expires, updated_at: iso }));
     return { target: publicTarget_(t), heldClaims: heldClaims_(table.rows(), operator, nowMs).map(publicTarget_), claimTtlMinutes: ttl };

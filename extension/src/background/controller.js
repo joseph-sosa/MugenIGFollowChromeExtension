@@ -8,9 +8,16 @@
 //    Network work runs one request at a time through serialize() and merges
 //    its results into the *current* state when it lands, so nothing a user
 //    did meanwhile is overwritten.
-//  * The operator holds one profile in reserve (upNext), so the next profile
-//    appears the moment a result is given; the result and a fresh reserve go
-//    to the server in one background request.
+//  * The operator holds a few profiles in reserve, so the next profile
+//    appears the moment a result is given, even when clicking faster than
+//    Apps Script answers; results and a topped-up reserve go to the server in
+//    one background request.
+//  * At most one "save + top up" request runs and one waits; a new result
+//    joins the waiting one instead of queueing another. A result given while
+//    a request is already out also goes in its own small save request right
+//    away, so the sheet is about one round trip behind and never piles up.
+//    Records already on their way are never sent twice, and a profile that
+//    was answered never comes back, whatever order the replies land in.
 //  * Records wait in an outbox until the server acknowledges them; the server
 //    de-duplicates by activity_id, so a retry after a crash is always safe.
 
@@ -21,6 +28,20 @@ import { isConfigured, normalizeUsername, validateConfig } from '../lib/validati
 import { localDayKey } from '../lib/dates.js';
 
 const ACTIVITY_TYPES = ['FOLLOW', 'SKIP', 'FLAG_ERROR', 'OTHER'];
+/** Profiles held behind the one on screen (the server allows up to 5 claims in all). */
+export const RESERVE_SIZE = 4;
+const WANT_CLAIMS = RESERVE_SIZE + 1;
+
+/** Profiles waiting in reserve, in the order they'll be shown. Older versions stored one as upNext. */
+function reserveOf(s) {
+  if (Array.isArray(s.reserve) && s.reserve.length) return s.reserve;
+  return s.upNext ? [s.upNext] : [];
+}
+
+/** Storage patch for a new reserve (always clears the old single-profile field). */
+function withReserve(list) {
+  return { reserve: list, upNext: null };
+}
 const FINAL_STATUSES = ['FOLLOWED', 'SKIPPED', 'ERROR'];
 
 class UserError extends Error {
@@ -110,7 +131,7 @@ export function createController({
     } else {
       await alarms.clear(ALARMS.SYNC);
     }
-    if ((s.currentTarget || s.upNext) && s.session.state === 'ACTIVE') {
+    if ((s.currentTarget || reserveOf(s).length) && s.session.state === 'ACTIVE') {
       const period = Math.max(1, Math.min(5, Math.floor((s.claimTtlMinutes || DEFAULTS.claimTtlMinutes) / 3)));
       const existing = await alarms.get(ALARMS.HEARTBEAT);
       if (!existing || existing.periodInMinutes !== period) {
@@ -145,8 +166,8 @@ export function createController({
     const pending = s.outbox.filter((i) => i.account_id === accountId && localDayKey(i.createdAt) === today);
     const pendingFollows = pending.filter(isFollow).length;
     const left = (s.serverCounts.targetsLeft || {})[accountId];
-    // The reserve profile is next in line, so it counts as waiting.
-    const reserve = s.upNext && s.upNext.account_id === accountId ? 1 : 0;
+    // Reserve profiles are next in line, so they count as waiting.
+    const reserve = reserveOf(s).filter((t) => t.account_id === accountId).length;
     return {
       targetsLeft: typeof left === 'number' ? left + reserve : null,
       syncedFollows: server.follows,
@@ -184,7 +205,8 @@ export function createController({
       totals: total,
       session: s.session,
       currentTarget: s.currentTarget,
-      upNext: s.upNext ? { username: s.upNext.username } : null,
+      upNext: reserveOf(s).length ? { username: reserveOf(s)[0].username } : null,
+      reserveCount: reserveOf(s).length,
       queueEmpty: !!s.queueEmptyAt && !s.currentTarget,
       claimTtlMinutes: s.claimTtlMinutes,
       sync: {
@@ -209,16 +231,17 @@ export function createController({
 
   /** Target ids this profile must not adopt from the server: finished locally, or being given back. */
   function excludedTargetIds(s) {
-    const ids = new Set(s.pendingReleases || []);
+    const ids = new Set([...(s.pendingReleases || []), ...(s.doneIds || [])]);
     s.outbox.forEach((i) => { if (i.kind === 'updateStatus') ids.add(i.payload.target_id); });
     s.failed.forEach((i) => { if (i.kind === 'updateStatus') ids.add(i.payload.target_id); });
     return ids;
   }
 
   /**
-   * Lines up the profile on screen (currentTarget) and the reserve (upNext)
-   * with the claims the server says this operator holds. Never resurrects a
-   * profile the operator already answered or gave back.
+   * Lines up the profile on screen (currentTarget) and the reserve with the
+   * claims the server says this operator holds. Never resurrects a profile
+   * the operator already answered or gave back, and keeps the reserve's order
+   * so profiles don't jump around.
    */
   function reconcileHeld(s, held, accountId) {
     if (!Array.isArray(held)) return {};
@@ -227,23 +250,32 @@ export function createController({
     const usable = held.filter((t) => !skip.has(t.target_id));
     const acc = accountId || (s.currentTarget && s.currentTarget.account_id) || s.selectedAccountId;
     let current = s.currentTarget;
-    let upNext = s.upNext;
     if (current && byId.has(current.target_id)) current = { ...current, claim_expires_at: byId.get(current.target_id).claim_expires_at };
-    if (upNext && byId.has(upNext.target_id)) upNext = { ...upNext, claim_expires_at: byId.get(upNext.target_id).claim_expires_at };
-    if (upNext && !byId.has(upNext.target_id)) upNext = null; // reserve expired or was reassigned
+    // Keep reserve profiles the server still has us holding; drop expired or reassigned ones.
+    let reserve = reserveOf(s)
+      .filter((t) => byId.has(t.target_id) && !skip.has(t.target_id))
+      .map((t) => ({ ...t, claim_expires_at: byId.get(t.target_id).claim_expires_at }));
     if (s.session.state === 'ACTIVE') {
-      if (!current && usable.length) {
-        // e.g. after a crash, or the first request after Start
-        const first = usable.find((t) => !upNext || t.target_id !== upNext.target_id) || usable[0];
-        current = { ...first, account_id: acc, lastHeartbeatAt: new Date(now()).toISOString() };
-        if (upNext && upNext.target_id === current.target_id) upNext = null;
+      if (!current) {
+        // e.g. the operator clicked faster than the reserve refilled, after a crash, or after Start
+        // A held claim this profile lost track of (e.g. a crash) comes first; otherwise the reserve.
+        const orphan = usable.find((t) => !reserve.some((r) => r.target_id === t.target_id));
+        const first = orphan || reserve[0];
+        if (first) {
+          current = { ...first, account_id: orphan ? acc : first.account_id, lastHeartbeatAt: new Date(now()).toISOString() };
+          reserve = reserve.filter((t) => t.target_id !== first.target_id);
+        }
       }
-      if (!upNext) {
-        const spare = usable.find((t) => !current || t.target_id !== current.target_id);
-        if (spare) upNext = { ...spare, account_id: (current && current.account_id) || acc };
+      const taken = new Set([current && current.target_id, ...reserve.map((t) => t.target_id)]);
+      const reserveAccount = (current && current.account_id) || acc;
+      for (const t of usable) {
+        if (reserve.length >= RESERVE_SIZE) break;
+        if (taken.has(t.target_id)) continue;
+        reserve.push({ ...t, account_id: reserveAccount });
+        taken.add(t.target_id);
       }
     }
-    return { currentTarget: current || null, upNext: upNext || null };
+    return { currentTarget: current || null, ...withReserve(reserve) };
   }
 
   /** Turns getState data into a storage patch. Lite state carries only claims and list sizes. */
@@ -303,16 +335,33 @@ export function createController({
    * gets state back. Results are merged into the state as it is *when the
    * reply lands*, so on-screen actions taken meanwhile are kept.
    */
-  async function runSync({ force = false, timeoutMs = DEFAULTS.backgroundTimeoutMs, claimAccountId = null, want = 2, lite = false } = {}) {
+  async function runSync(opts = {}) {
     const s = await store.getAll();
     if (!isConfigured(s.config)) return { s, skipped: 'not_configured' };
-    if (s.sync.held && !force) return { s, skipped: 'held' };
+    if (s.sync.held && !opts.force) return { s, skipped: 'held' };
+    // Records another request is already carrying stay out of this one.
+    const due = dueItems(s.outbox, now(), opts.force).filter((i) => !inFlight.has(i.id));
+    const sentItems = [
+      ...due.filter((i) => i.kind === 'updateStatus').slice(0, LIMITS.maxSyncBatch),
+      ...due.filter((i) => i.kind === 'activity').slice(0, LIMITS.maxSyncBatch),
+    ];
+    if (opts.saveOnly && !sentItems.length) return { s, skipped: 'nothing_to_save' };
+    sentItems.forEach((i) => inFlight.add(i.id));
+    try {
+      return await sendSync(s, sentItems, opts);
+    } finally {
+      sentItems.forEach((i) => inFlight.delete(i.id));
+    }
+  }
 
-    const due = dueItems(s.outbox, now(), force);
-    const statusItems = due.filter((i) => i.kind === 'updateStatus').slice(0, LIMITS.maxSyncBatch);
-    const activityItems = due.filter((i) => i.kind === 'activity').slice(0, LIMITS.maxSyncBatch);
-    const releases = (s.pendingReleases || []).slice(0, 10);
-    const sentItems = [...statusItems, ...activityItems];
+  /** Ids of outbox records currently on their way to the server. */
+  const inFlight = new Set();
+
+  async function sendSync(s, sentItems, { timeoutMs = DEFAULTS.backgroundTimeoutMs, claimAccountId = null, want = WANT_CLAIMS, lite = false, saveOnly = false } = {}) {
+    const statusItems = sentItems.filter((i) => i.kind === 'updateStatus');
+    const activityItems = sentItems.filter((i) => i.kind === 'activity');
+    // Give-backs travel with the main request only, never the side save.
+    const releases = saveOnly ? [] : (s.pendingReleases || []).slice(0, 10);
 
     let meta = {};
     let data;
@@ -410,7 +459,11 @@ export function createController({
       };
       const patch = { outbox, failed, localLog: log, pendingReleases: base.pendingReleases };
       if (data.state) {
-        Object.assign(patch, statePatch(base, data.state));
+        const sp = statePatch(base, data.state);
+        // A side save may have started before a top-up claimed new profiles,
+        // so its list of held claims is out of date: take only the totals.
+        if (saveOnly) ['currentTarget', 'reserve', 'upNext'].forEach((k) => delete sp[k]);
+        Object.assign(patch, sp);
         if (!data.state.todayCounts && counted.length) patch.serverCounts = bumpCounts(patch.serverCounts || f.serverCounts, counted);
       }
       if (claimAccountId && data.claim) {
@@ -431,9 +484,57 @@ export function createController({
     return serialize(() => runSync(opts).catch(() => {}), name);
   }
 
-  /** Tops up the profile on screen + reserve for the selected account (one request). */
+  // At most one top-up runs and one waits; later callers join the waiting one.
+  // The waiting one reads the outbox when it starts, so it carries every
+  // result given meanwhile.
+  let refillWaiting = null;
+  let refillRunning = null;
+
+  /** Saves results and tops up the profile on screen + reserve for an account (one request). */
   function refill(accountId, { lite = true } = {}) {
-    return serialize(() => runSync({ force: true, claimAccountId: accountId, want: 2, lite }), 'getting the next profile');
+    if (refillWaiting && refillWaiting.accountId === accountId) {
+      if (!lite) refillWaiting.lite = false;
+      return refillWaiting.promise;
+    }
+    const entry = { accountId, lite };
+    entry.promise = serialize(async () => {
+      if (refillWaiting === entry) refillWaiting = null;
+      refillRunning = entry;
+      try {
+        return await runSync({ force: true, claimAccountId: accountId, want: WANT_CLAIMS, lite: entry.lite });
+      } finally {
+        if (refillRunning === entry) refillRunning = null;
+      }
+    }, 'getting the next profile');
+    refillWaiting = entry;
+    return entry.promise;
+  }
+
+  // The side save: sends new results straight away while a top-up is out.
+  let saveRunning = null;
+  let saveAgain = false;
+  function saveNow() {
+    if (saveRunning) {
+      saveAgain = true;
+      return saveRunning;
+    }
+    saveRunning = (async () => {
+      try {
+        do {
+          saveAgain = false;
+          await runSync({ force: true, lite: true, saveOnly: true }).catch(() => {});
+        } while (saveAgain);
+      } finally {
+        saveRunning = null;
+      }
+    })();
+    return saveRunning;
+  }
+
+  /** After a result: save it now and top the reserve up, without queueing behind other requests. */
+  function sendResult(accountId) {
+    if (refillRunning || running) saveNow();
+    return refill(accountId);
   }
 
   // -------------------------------------------------- "Update now" (user)
@@ -559,15 +660,34 @@ export function createController({
     };
   }
 
-  /** Shows the reserve profile immediately, if there is one. */
+  /** Shows the next reserve profile immediately, if there is one. */
   function promoteReserve(s) {
-    if (!s.upNext) return null;
-    return { currentTarget: { ...s.upNext, lastHeartbeatAt: new Date(now()).toISOString() }, upNext: null, queueEmptyAt: null };
+    const list = reserveOf(s);
+    if (!list.length) return null;
+    return { currentTarget: { ...list[0], lastHeartbeatAt: new Date(now()).toISOString() }, ...withReserve(list.slice(1)), queueEmptyAt: null };
   }
 
-  /** Loads a profile when none was waiting in reserve; reports failures as a notice. */
+  /** Reserve profiles that belong to another account (or all of them): handed back. */
+  function releaseReserve(f, keep = () => false) {
+    const list = reserveOf(f);
+    const gone = list.filter((t) => !keep(t));
+    if (!gone.length) return null;
+    return { pendingReleases: [...(f.pendingReleases || []), ...gone.map((t) => t.target_id)], ...withReserve(list.filter(keep)) };
+  }
+
+  /**
+   * Loads a profile when none was waiting in reserve. If a top-up is already
+   * on its way, its reply brings the profile, so wait for it rather than
+   * queueing a second request behind it. Reports failures as a notice.
+   */
   async function loadProfile(accountId, lite) {
     try {
+      const inFlight = refillRunning && refillRunning.accountId === accountId ? refillRunning.promise : null;
+      if (inFlight) {
+        await inFlight.catch(() => {});
+        const s = await store.getAll();
+        if (s.currentTarget || s.session.state !== 'ACTIVE') return;
+      }
       await refill(accountId, { lite });
     } catch (err) {
       await mutate(() => ({ notice: { kind: 'warning', text: `Couldn\u2019t load the next profile: ${err.message}` } }));
@@ -599,7 +719,7 @@ export function createController({
         };
         if (changedOperator) {
           // A different operator on this profile: don't carry over the previous one's local data.
-          Object.assign(patch, { accounts: [], selectedAccountId: null, currentTarget: null, upNext: null, pendingReleases: [], serverCounts: { localDay: null, serverDay: null, counts: {} }, session: { state: 'IDLE', startedAt: null, pausedAt: null }, localLog: [] });
+          Object.assign(patch, { accounts: [], selectedAccountId: null, currentTarget: null, ...withReserve([]), pendingReleases: [], serverCounts: { localDay: null, serverDay: null, counts: {} }, session: { state: 'IDLE', startedAt: null, pausedAt: null }, localLog: [] });
           if (f.outbox.length) patch.notice = { kind: 'warning', text: `Connected as ${pinged.operator.operator_name}. ${f.outbox.length} unsaved record(s) from the previous operator were kept and will be retried.` };
         }
         return patch;
@@ -624,10 +744,10 @@ export function createController({
           throw new UserError('TARGET_OPEN', `Finish or give back @${f.currentTarget.username} before switching accounts.`);
         }
         const patch = { selectedAccountId: accountId, queueEmptyAt: null };
-        if (f.upNext && f.upNext.account_id !== accountId) {
-          // The reserve belongs to the old account: hand it back.
-          patch.pendingReleases = [...(f.pendingReleases || []), f.upNext.target_id];
-          patch.upNext = null;
+        // Reserve profiles for the old account: hand them back.
+        const back = releaseReserve(f, (t) => t.account_id === accountId);
+        if (back) {
+          Object.assign(patch, back);
           released = true;
         }
         return patch;
@@ -667,10 +787,7 @@ export function createController({
           accounts = accounts.filter((a) => a.account_id !== accountId);
           if (selectedAccountId === accountId) selectedAccountId = (accounts.find((a) => a.status === 'ACTIVE') || accounts[0] || {}).account_id || null;
         }
-        if (status !== 'ACTIVE' && f.upNext && f.upNext.account_id === accountId) {
-          patch.pendingReleases = [...(f.pendingReleases || []), f.upNext.target_id];
-          patch.upNext = null;
-        }
+        if (status !== 'ACTIVE') Object.assign(patch, releaseReserve(f, (t) => t.account_id !== accountId) || {});
         return { ...patch, accounts, selectedAccountId };
       });
     },
@@ -688,14 +805,14 @@ export function createController({
         return patch;
       });
       if (next && !s.currentTarget) await loadProfile(s.selectedAccountId, false);
-      else if (next && !s.upNext) refill(s.selectedAccountId).catch(() => {});
+      else if (next && reserveOf(s).length < RESERVE_SIZE) refill(s.selectedAccountId).catch(() => {});
       return store.getAll();
     },
 
     async pauseSession() {
       const s = await mutate((f) => {
-        const ids = [f.currentTarget, f.upNext].filter(Boolean).map((t) => t.target_id);
-        const patch = { session: { ...f.session, state: 'PAUSED', pausedAt: new Date(now()).toISOString() }, currentTarget: null, upNext: null };
+        const ids = [f.currentTarget, ...reserveOf(f)].filter(Boolean).map((t) => t.target_id);
+        const patch = { session: { ...f.session, state: 'PAUSED', pausedAt: new Date(now()).toISOString() }, currentTarget: null, ...withReserve([]) };
         if (ids.length) patch.pendingReleases = [...(f.pendingReleases || []), ...ids];
         // Pausing means stepping away: hand the profiles back so the other operator can take them.
         if (f.currentTarget) patch.notice = { kind: 'info', text: `Session paused. @${f.currentTarget.username} was returned to the queue.` };
@@ -715,7 +832,7 @@ export function createController({
         return promoteReserve(f);
       });
       if (!s.currentTarget) await loadProfile(s.selectedAccountId, true);
-      else if (!s.upNext) refill(s.selectedAccountId).catch(() => {});
+      else if (reserveOf(s).length < RESERVE_SIZE) refill(s.selectedAccountId).catch(() => {});
       return store.getAll();
     },
 
@@ -734,21 +851,24 @@ export function createController({
         if (!target) throw new UserError('NO_TARGET', 'There is no profile on screen.');
         accountId = target.account_id;
         const { item, entry } = resultRecords(f, target, status, notes);
-        const patch = { outbox: enqueue(f.outbox, item), localLog: pushLog(f.localLog, entry), currentTarget: null };
+        const patch = {
+          outbox: enqueue(f.outbox, item), localLog: pushLog(f.localLog, entry), currentTarget: null,
+          doneIds: [target.target_id, ...(f.doneIds || [])].slice(0, 200), // never shown again
+        };
         if (next && f.session.state === 'ACTIVE') {
           Object.assign(patch, promoteReserve(f) || {});
-        } else if (f.upNext) {
+        } else if (reserveOf(f).length) {
           // Goal reached (no next): give the reserve back.
-          patch.pendingReleases = [...(f.pendingReleases || []), f.upNext.target_id];
-          patch.upNext = null;
+          Object.assign(patch, releaseReserve(f));
           release = true;
         }
         return patch;
       });
       if (next && s.session.state === 'ACTIVE') {
-        if (s.currentTarget) refill(accountId).catch(() => {}); // instant: result + new reserve in the background
+        if (s.currentTarget) sendResult(accountId).catch(() => {}); // instant: result + new reserve in the background
         else await loadProfile(accountId, true); // no reserve yet: one request does both
       } else {
+        if (running) saveNow();
         kickSync(release ? { force: true } : undefined);
       }
       return store.getAll();
@@ -858,7 +978,7 @@ export function createController({
 
   async function heartbeatTick() {
     const s = await store.getAll();
-    const target = s.currentTarget || s.upNext;
+    const target = s.currentTarget || reserveOf(s)[0];
     if (!target || s.session.state !== 'ACTIVE' || !isConfigured(s.config)) {
       await ensureAlarms(s);
       return;
@@ -870,7 +990,8 @@ export function createController({
         const byId = new Map(held.map((t) => [t.target_id, t]));
         const patch = {};
         if (f.currentTarget && byId.has(f.currentTarget.target_id)) patch.currentTarget = { ...f.currentTarget, claim_expires_at: byId.get(f.currentTarget.target_id).claim_expires_at, lastHeartbeatAt: new Date(now()).toISOString() };
-        if (f.upNext && byId.has(f.upNext.target_id)) patch.upNext = { ...f.upNext, claim_expires_at: byId.get(f.upNext.target_id).claim_expires_at };
+        const list = reserveOf(f);
+        if (list.length) Object.assign(patch, withReserve(list.map((t) => (byId.has(t.target_id) ? { ...t, claim_expires_at: byId.get(t.target_id).claim_expires_at } : t))));
         return patch;
       });
     } catch (err) {
@@ -879,7 +1000,8 @@ export function createController({
           if (f.currentTarget && f.currentTarget.target_id === target.target_id) {
             return { currentTarget: null, notice: { kind: 'warning', text: `Your hold on @${target.username} ran out and it was picked up elsewhere. Get the next target to continue.` } };
           }
-          if (f.upNext && f.upNext.target_id === target.target_id) return { upNext: null };
+          const list = reserveOf(f);
+          if (list.some((t) => t.target_id === target.target_id)) return withReserve(list.filter((t) => t.target_id !== target.target_id));
           return null;
         });
       }

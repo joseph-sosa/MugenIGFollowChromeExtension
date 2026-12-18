@@ -35,8 +35,10 @@ export function defaultState() {
     selectedAccountId: null,
     session: { state: 'IDLE', startedAt: null, pausedAt: null },
     queueEmptyAt: null, // set when Get next target found nothing
-    upNext: null, // the next profile, already held, shown instantly after a result
+    reserve: [], // the next few profiles, already held, shown instantly after a result
+    upNext: null, // (older versions) a single reserve profile; read once, then moved into reserve
     pendingReleases: [], // target ids being handed back (sent with the next request)
+    doneIds: [], // target ids answered on this profile (recent), never shown again
     givenBack: [], // recently given-back target ids, offered again only when nothing else is left
     currentTarget: null, // { target_id, username, account_id, claimed_at, claim_expires_at, lastHeartbeatAt }
     claimTtlMinutes: DEFAULTS.claimTtlMinutes,

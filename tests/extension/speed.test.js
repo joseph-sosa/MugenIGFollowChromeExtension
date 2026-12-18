@@ -15,9 +15,20 @@ async function ready({ targets = names(10), delayMs = 0, goal } = {}) {
   const base = bridge(h);
   const net = base.net;
   net.delayMs = delayMs;
+  net.active = 0;
+  net.maxActive = 0;
+  net.savedAt = {}; // activity_id -> when it reached the sheet
   const callApi = async (config, action, payload, opts) => {
-    if (net.delayMs) await sleep(net.delayMs);
-    return base.callApi(config, action, payload, opts);
+    net.active++;
+    net.maxActive = Math.max(net.maxActive, net.active);
+    try {
+      if (net.delayMs) await sleep(net.delayMs);
+      const data = await base.callApi(config, action, payload, opts);
+      ((payload && payload.statusUpdates) || []).forEach((u) => { if (!net.savedAt[u.activity_id]) net.savedAt[u.activity_id] = Date.now(); });
+      return data;
+    } finally {
+      net.active--;
+    }
   };
   const { controller: c } = makeController({ area: fakeStorageArea(), callApi, clock: h.clock });
   const saved = net.delayMs;
@@ -68,6 +79,63 @@ describe('instant next profile', () => {
     assert.ok(!h.rows('Targets').some((t) => t.status === 'FOLLOWED' && [v.currentTarget.username, v.upNext && v.upNext.username].includes(t.username)), 'answered profiles never come back');
   });
 
+  test('a burst of quick follows never waits on the server (reserve of four)', async () => {
+    const { h, c } = await ready({ targets: names(20), delayMs: 400 });
+    const times = [];
+    const seen = [];
+    for (let i = 0; i < 4; i++) {
+      const t0 = Date.now();
+      const r = await c.handleMessage({ type: 'completeTarget', status: 'FOLLOWED', next: true });
+      times.push(Date.now() - t0);
+      seen.push(r.view.currentTarget && r.view.currentTarget.username);
+      await sleep(60); // much faster than one 400 ms round trip
+    }
+    assert.ok(times.every((ms) => ms < 100), `every click answered at once: ${times}`);
+    assert.deepEqual(seen, ['person_002', 'person_003', 'person_004', 'person_005']);
+    await c.whenIdle();
+    assert.equal(h.rows('ActivityLog').length, 4, 'every result saved exactly once');
+  });
+
+  test('steady follows faster than the server never wait, and each reaches the sheet within about one round trip', async () => {
+    const { h, net, c } = await ready({ targets: names(40), delayMs: 300 });
+    net.maxActive = 0;
+    const times = [];
+    const clickedAt = [];
+    for (let i = 0; i < 10; i++) {
+      const t0 = Date.now();
+      const r = await c.handleMessage({ type: 'completeTarget', status: 'FOLLOWED', next: true });
+      times.push(Date.now() - t0);
+      clickedAt.push({ at: t0, id: r.view.recentFollows[0].activity_id });
+      assert.ok(r.view.currentTarget, `profile ready on click ${i + 1}`);
+      await sleep(150); // a follow every 150 ms against a 300 ms server
+    }
+    await c.whenIdle();
+    await sleep(700); // let the side save finish too
+    assert.ok(times.every((ms) => ms < 100), `every click answered at once: ${times}`);
+    assert.equal(h.rows('ActivityLog').length, 10, 'every result saved exactly once');
+    const lags = clickedAt.map(({ at, id }) => net.savedAt[id] - at);
+    // One round trip is 300 ms; a follow never waits behind a queue of requests.
+    assert.ok(lags.every((ms) => ms < 700), `click -> in the sheet (ms): ${lags}`);
+    assert.ok(net.maxActive <= 2, `at most two requests at once, saw ${net.maxActive}`);
+  });
+
+  test('a side save that lands late never brings back a profile or drops the reserve', async () => {
+    const { h, c } = await ready({ targets: names(20), delayMs: 250 });
+    for (let i = 0; i < 6; i++) {
+      await c.handleMessage({ type: 'completeTarget', status: 'FOLLOWED', next: true });
+      await sleep(90);
+    }
+    await c.whenIdle();
+    await sleep(600);
+    const v = (await c.handleMessage({ type: 'getView' })).view;
+    const followed = new Set(h.rows('Targets').filter((t) => t.status === 'FOLLOWED').map((t) => t.username));
+    assert.equal(followed.size, 6);
+    assert.ok(!followed.has(v.currentTarget.username), 'answered profile not back on screen');
+    assert.equal(v.reserveCount, 4, 'reserve full again');
+    assert.equal(v.sync.pending, 0);
+    assert.equal(h.rows('ActivityLog').length, 6);
+  });
+
   test('a refresh that was already in flight cannot bring back a profile just answered', async () => {
     const { c } = await ready({ delayMs: 250 });
     const before = (await c.handleMessage({ type: 'getView' })).view.currentTarget.username;
@@ -88,7 +156,8 @@ describe('instant next profile', () => {
     assert.equal(r.view.currentTarget.username, 'person_002');
     await c.whenIdle();
     assert.equal(h.rows('Targets')[0].status, 'PENDING');
-    assert.deepEqual(claimed(h).sort(), ['person_002', 'person_003']);
+    // person_001 went back; the profile on screen + four in reserve are held.
+    assert.deepEqual(claimed(h).sort(), ['person_002', 'person_003', 'person_004', 'person_005', 'person_006']);
   });
 
   test('pause and Get next target answer instantly', async () => {
