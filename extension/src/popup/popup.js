@@ -138,6 +138,20 @@ function progressRow() {
       h('div', { class: 'sub' }, subParts.join(' \u00b7 ') || ' ')));
 }
 
+/**
+ * Loads the profile in the tab you're on instead of opening a new one.
+ * tabs.update only sets the address; it needs no extra permission and the
+ * extension still can't read what's on the page.
+ */
+async function openProfile(username) {
+  const url = `https://www.instagram.com/${encodeURIComponent(username)}/`;
+  try {
+    await chrome.tabs.update({ url }); // the active tab in this window
+  } catch {
+    await chrome.tabs.create({ url }); // no usable tab (rare): fall back to a new one
+  }
+}
+
 /** Start = start the session and load the first profile, in one click. */
 function startFlow() {
   return act('startSession', { next: !goalReached() });
@@ -192,7 +206,7 @@ function mainCard() {
     h('div', { class: 'handle' }, `@${t.username}`),
     h('ol', { class: 'steps' },
       h('li', {}, h('span', { class: 'n' }, '1'),
-        h('button', { class: 'block', onclick: () => chrome.tabs.create({ url: `https://www.instagram.com/${encodeURIComponent(t.username)}/` }) }, 'Open profile \u2197')),
+        h('button', { class: 'block', onclick: () => openProfile(t.username) }, 'Open profile')),
       h('li', {}, h('span', { class: 'n' }, '2'), h('span', {}, 'Follow them on Instagram')),
       h('li', {}, h('span', { class: 'n' }, '3'),
         h('button', { class: 'good block', disabled: busy, onclick: () => finish('FOLLOWED') }, 'I followed them'))),

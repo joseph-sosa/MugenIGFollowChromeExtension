@@ -21,7 +21,7 @@ If an operator followed someone after their claim expired and someone else took 
 `claimNext` returns the operator's live claim instead of a new one. This prevents hoarding and makes retried requests harmless. Switching Instagram account is blocked while a target is held, so every activity row has the right `account_id`.
 
 ### 7. No content scripts
-Nothing the PRD requires needs access to Instagram pages, so the extension has none. "Open profile" opens a normal tab. This keeps permissions minimal and makes it impossible for the extension to read Instagram session data.
+Nothing the PRD requires needs access to Instagram pages, so the extension has none. "Open profile" loads the profile in the current tab (`chrome.tabs.update`, which only sets the address and needs no permission). This keeps permissions minimal and makes it impossible for the extension to read Instagram session data.
 
 ### 8. Local outbox with server-side de-duplication
 Records are written to `chrome.storage.local` before any network call and carry a client-generated UUID. Retrying is always safe, so the extension can retry aggressively after crashes, suspensions and network failures.

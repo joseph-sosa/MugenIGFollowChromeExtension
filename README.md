@@ -170,7 +170,7 @@ In the Settings page (or popup → **Settings**): paste the Web App URL, Operato
 
 1. **Accounts** tab: add the Instagram accounts you work from (username only). Tap an account to work from it, or switch at any time with the **@account** menu at the top.
 2. **Today** tab: press **Start**. The first profile loads right away.
-3. Follow the three steps on the card: **Open profile ↗**, follow them on Instagram yourself, then press **I followed them** (or **Skip** / **Problem…**). The next profile loads by itself, until you reach your daily goal. **Give this profile back** returns it to the queue.
+3. Follow the three steps on the card: **Open profile** (it loads in the tab you're on), follow them on Instagram yourself, then press **I followed them** (or **Skip** / **Problem…**). The next profile loads by itself, until you reach your daily goal. **Give this profile back** returns it to the queue.
 4. **Pause** (top right of the card) when you step away: your current profile goes back to the queue for the other operator.
 5. Did something outside the list? **+ Log something you did outside the list** at the bottom; it's marked *Manual*.
 

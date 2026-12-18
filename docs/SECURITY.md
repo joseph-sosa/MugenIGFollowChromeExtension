@@ -3,7 +3,7 @@
 ## Instagram data
 
 - The extension never asks for, reads, stores or sends Instagram passwords, cookies or session tokens.
-- It requests only `storage` and `alarms`, plus host access to `script.google.com` / `script.googleusercontent.com` (where the Apps Script Web App lives). It has **no** `cookies`, `webRequest`, `tabs`, `scripting` permission and **no content scripts** — it can't see Instagram pages at all. "Open profile" just opens a normal new tab.
+- It requests only `storage` and `alarms`, plus host access to `script.google.com` / `script.googleusercontent.com` (where the Apps Script Web App lives). It has **no** `cookies`, `webRequest`, `tabs`, `scripting` permission and **no content scripts** — it can't see Instagram pages at all. "Open profile" just sets the current tab's address (`chrome.tabs.update`), which needs no permission and gives no access to the page.
 - API requests are sent with `credentials: 'omit'`, so no browser cookies (Google or otherwise) go with them.
 - A test (`tests/extension/lib.test.js`) fails if the manifest gains permissions or the source starts using cookie APIs.
 
