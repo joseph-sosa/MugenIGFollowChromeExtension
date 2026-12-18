@@ -111,12 +111,15 @@ describe('target workflow', () => {
     assert.ok(!alarms.map.has(ALARMS.HEARTBEAT));
   });
 
-  test('double-clicking "Get next target" claims only one target', async () => {
+  test('double-clicking "Get next target" shows one profile and holds one reserve, no more', async () => {
     const { h, c } = await ready();
     await c.handleMessage({ type: 'startSession' });
     const [a, b] = await Promise.all([c.handleMessage({ type: 'claimNext' }), c.handleMessage({ type: 'claimNext' })]);
     assert.equal(a.view.currentTarget.target_id, b.view.currentTarget.target_id);
-    assert.equal(h.rows('Targets').filter((t) => t.status === 'CLAIMED').length, 1);
+    await c.whenIdle();
+    const v = (await c.handleMessage({ type: 'getView' })).view;
+    assert.equal(h.rows('Targets').filter((t) => t.status === 'CLAIMED').length, 2, 'profile on screen + reserve');
+    assert.notEqual(v.upNext.username, v.currentTarget.username);
   });
 
   test('two operators in separate profiles get different targets', async () => {
@@ -131,13 +134,14 @@ describe('target workflow', () => {
     assert.notEqual(a.view.currentTarget.target_id, b.view.currentTarget.target_id);
   });
 
-  test('pausing hands the target back to the queue', async () => {
+  test('pausing hands the profile and the reserve back to the queue', async () => {
     const { h, c } = await ready();
-    await c.handleMessage({ type: 'startSession' });
-    await c.handleMessage({ type: 'claimNext' });
+    await settle(c, { type: 'startSession', next: true });
+    assert.equal(h.rows('Targets').filter((t) => t.status === 'CLAIMED').length, 2);
     const r = await c.handleMessage({ type: 'pauseSession' });
-    assert.equal(r.view.currentTarget, null);
-    assert.equal(h.rows('Targets')[0].status, 'PENDING');
+    assert.equal(r.view.currentTarget, null, 'instant on screen');
+    await c.whenIdle();
+    assert.equal(h.rows('Targets').filter((t) => t.status === 'CLAIMED').length, 0);
   });
 
   test('cannot switch accounts while holding a target', async () => {
@@ -309,16 +313,20 @@ describe('one-click flow', () => {
     assert.equal(r.view.currentTarget.username, 'alpha');
   });
 
-  test('a result with next saves it and loads the next profile in one request', async () => {
+  test('a result with next shows the reserve instantly, then saves + refills in one request', async () => {
     const { h, c, net } = await ready();
-    await c.handleMessage({ type: 'startSession', next: true });
+    await settle(c, { type: 'startSession', next: true });
     const before = net.calls.length;
     const r = await c.handleMessage({ type: 'completeTarget', status: 'FOLLOWED', next: true });
-    assert.equal(r.view.currentTarget.username, 'bravo');
-    assert.deepEqual(net.calls.slice(before), ['sync'], 'one request for both');
-    assert.equal(h.rows('Targets')[0].status, 'FOLLOWED');
-    assert.equal(r.view.sync.pending, 0);
+    assert.equal(r.view.currentTarget.username, 'bravo', 'reserve shown without waiting');
+    assert.equal(r.view.sync.pending, 1, 'answered before the result was sent');
     await c.whenIdle();
+    assert.deepEqual(net.calls.slice(before), ['sync'], 'one background request for result + new reserve');
+    assert.equal(h.rows('Targets')[0].status, 'FOLLOWED');
+    const v = (await c.handleMessage({ type: 'getView' })).view;
+    assert.equal(v.sync.pending, 0);
+    assert.equal(v.upNext.username, 'charlie');
+    assert.equal(v.selectedAccount.today.follows, 1);
     assert.equal((await c.handleMessage({ type: 'getView' })).view.sync.pending, 0);
   });
 
@@ -328,6 +336,6 @@ describe('one-click flow', () => {
     const r = await c.handleMessage({ type: 'completeTarget', status: 'SKIPPED', next: true });
     assert.equal(r.view.currentTarget, null);
     assert.equal(r.view.queueEmpty, true);
-    assert.equal(r.view.notice, null);
+    assert.ok(!r.view.notice || !/target|profile/i.test(r.view.notice.text), 'no banner about the empty list');
   });
 });

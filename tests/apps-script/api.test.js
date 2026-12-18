@@ -506,3 +506,96 @@ describe('sync + claim in one request', () => {
     assert.equal(r.claim.target, null);
   });
 });
+
+describe('reserve claims and cheap reads', () => {
+  test('want=2 holds the profile plus one reserve; asking again reuses them', () => {
+    const { h, alex, accA } = setup();
+    h.addTargets(['p_one', 'p_two', 'p_three']);
+    const r = alex('claimNext', { account_id: accA.account_id, want: 2 }).data;
+    assert.deepEqual(r.targets.map((t) => t.username), ['p_one', 'p_two']);
+    const again = alex('claimNext', { account_id: accA.account_id, want: 2 }).data;
+    assert.equal(again.reused, true);
+    assert.deepEqual(again.targets.map((t) => t.username), ['p_one', 'p_two']);
+    assert.equal(alex('claimNext', { account_id: accA.account_id, want: 9 }).data.targets.length, 2, 'capped at two');
+  });
+
+  test('sync can release, save and top up in one request', () => {
+    const { h, alex, accA } = setup();
+    h.addTargets(['p_one', 'p_two', 'p_three', 'p_four']);
+    const [one, two] = alex('claimNext', { account_id: accA.account_id, want: 2 }).data.targets;
+    const r = alex('sync', {
+      release: [two.target_id],
+      statusUpdates: [{ target_id: one.target_id, status: 'FOLLOWED', account_id: accA.account_id, activity_id: 'rv-000001' }],
+      claimNext: { account_id: accA.account_id, want: 2 },
+      lite: true,
+    }).data;
+    assert.deepEqual(r.released, [two.target_id]);
+    assert.deepEqual(r.claim.targets.map((t) => t.username), ['p_three', 'p_four'], 'a profile released in the same request is not handed straight back');
+    assert.equal(h.rows('Targets')[1].status, 'PENDING');
+    assert.equal(r.state.lite, true);
+    assert.equal(r.state.todayCounts, undefined, 'lite skips the ActivityLog scan');
+    assert.deepEqual(r.state.heldClaims.map((t) => t.username), ['p_three', 'p_four']);
+  });
+
+  test('heartbeat keeps the reserve held too', () => {
+    const { h, alex, accA } = setup();
+    h.addTargets(['p_one', 'p_two']);
+    const [one] = alex('claimNext', { account_id: accA.account_id, want: 2 }).data.targets;
+    h.advanceMinutes(10);
+    const r = alex('heartbeat', { target_id: one.target_id }).data;
+    assert.equal(r.heldClaims.length, 2);
+    r.heldClaims.forEach((t) => assert.equal(Date.parse(t.claim_expires_at), h.clock.now + 15 * 60000));
+  });
+
+  test('release all hands back every claim', () => {
+    const { h, alex, accA } = setup();
+    h.addTargets(['p_one', 'p_two']);
+    alex('claimNext', { account_id: accA.account_id, want: 2 });
+    assert.equal(alex('releaseClaim', { all: true }).data.releasedIds.length, 2);
+    assert.equal(h.rows('Targets').filter((t) => t.status === 'CLAIMED').length, 0);
+  });
+
+  test('duplicate checks read only the activity_id column', () => {
+    const { h, a, alex, accA } = setup();
+    for (let i = 0; i < 30; i++) alex('syncActivity', { records: [{ activity_id: `bulk-${String(i).padStart(5, '0')}`, account_id: accA.account_id, activity_type: 'OTHER' }] });
+    const env = h.post({ action: 'sync', operatorId: a.operator_id, token: a.token, payload: { lite: true, records: [{ activity_id: 'bulk-00001', account_id: accA.account_id, activity_type: 'OTHER' }] } });
+    assert.equal(env.ok, true, JSON.stringify(env.error));
+    assert.ok('ActivityLog.activity_id' in env.timing.readMs, JSON.stringify(env.timing));
+    assert.equal(env.timing.readMs.ActivityLog, undefined, 'the full log was not read');
+    assert.deepEqual(env.data.activity.duplicates, ['bulk-00001']);
+  });
+
+  test('today\u2019s counts ignore history older than the backdating window without reading it', () => {
+    const { h, alex, accA } = setup();
+    const s = h.sheet('ActivityLog');
+    const hdr = s.data[0];
+    const old = new Date(h.clock.now - 30 * 86400000).toISOString();
+    const opId = h.rows('Operators')[0].operator_id;
+    for (let i = 0; i < 500; i++) {
+      const row = new Array(hdr.length).fill('');
+      row[hdr.indexOf('activity_id')] = `old-${i}xxxxx`;
+      row[hdr.indexOf('operator_id')] = opId;
+      row[hdr.indexOf('account_id')] = accA.account_id;
+      row[hdr.indexOf('activity_type')] = 'FOLLOW';
+      row[hdr.indexOf('activity_status')] = 'COMPLETED';
+      row[hdr.indexOf('created_at')] = old;
+      s.data.push(row);
+    }
+    alex('syncActivity', { records: [{ activity_id: 'today-0001', account_id: accA.account_id, activity_type: 'FOLLOW' }] });
+    const st = alex('getState').data;
+    assert.equal(st.todayCounts[accA.account_id].follows, 1);
+  });
+});
+
+
+describe('given-back profiles', () => {
+  test('are skipped while other profiles are waiting, then offered again', () => {
+    const { h, alex, accA } = setup();
+    h.addTargets(['p_one', 'p_two']);
+    const one = alex('claimNext', { account_id: accA.account_id }).data.target;
+    const r = alex('sync', { release: [one.target_id], claimNext: { account_id: accA.account_id, want: 1 } }).data;
+    assert.equal(r.claim.target.username, 'p_two');
+    const r2 = alex('sync', { claimNext: { account_id: accA.account_id, want: 2, avoid: [one.target_id] } }).data;
+    assert.deepEqual(r2.claim.targets.map((t) => t.username), ['p_two', 'p_one'], 'nothing else left, so it comes back last');
+  });
+});

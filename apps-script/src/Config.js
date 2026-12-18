@@ -77,6 +77,8 @@ const DEFAULT_CLAIM_TTL_MINUTES = 15;
 const MIN_CLAIM_TTL_MINUTES = 2;
 const MAX_CLAIM_TTL_MINUTES = 240;
 const MAX_SYNC_BATCH = 50;
+/** Claims an operator may hold at once: the profile on screen plus one ready to go. */
+const MAX_HELD_CLAIMS = 2;
 const MAX_REQUEST_BYTES = 100000;
 const LOCK_WAIT_MS = 10000;
 /** Client timestamps older than this (or in the future) are replaced by server time. */

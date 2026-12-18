@@ -102,6 +102,16 @@ completeTarget / recordManual
 - **Service worker suspension / browser restart:** listeners are registered at top level; `onStartup` and every wake-up recreate alarms and resume syncing; the session and current target are restored from storage; `getState` re-adopts a claim the sheet says this operator holds.
 - **Alarms:** `mugen-sync` (every N minutes, default 5), `mugen-retry` (one-shot at the next back-off time), `mugen-heartbeat` (only while holding a target in an active session).
 
+## Speed: the reserve profile
+
+- The operator holds **two** claims while working: the profile on screen and one in reserve (`claimNext`/`sync` take `want: 2`, capped by `MAX_HELD_CLAIMS`). **I followed them**, **Skip**, **Problem**, **Give this profile back** and **Get next target** show the reserve instantly (no network wait); one background `sync` then sends the result and tops the reserve up.
+- The controller has two lanes: `mutate()` — a short read-modify-write on storage for on-screen actions, which answer at once — and `serialize()` — one network request at a time. `runSync` merges its reply into the state *as it is when the reply lands*, so actions taken meanwhile are never overwritten, and a reply can never bring back a profile already answered (`excludedTargetIds`) or being given back (`pendingReleases`).
+- Releases (pause, give back, account switch, goal reached) are queued in `pendingReleases` and sent with the next request (`sync.release`). Given-back profiles go to `claimNext.avoid` so they aren't offered straight back while others are waiting.
+- After a result, the reply is `lite`: no ActivityLog scan; the extension adds the accepted follows to its own totals. Full refreshes (alarm, popup open, Update now) recount.
+- Server reads stay cheap as the sheet grows: duplicate checks read only the `activity_id` column; today's counts and History read ActivityLog from the bottom and stop at rows older than the 7-day backdating window. Heartbeats extend both claims.
+
+Measured in Chrome against a stand-in server taking 1.5 s per request: click → next profile on screen went from ~1,530 ms to ~10 ms.
+
 ## Update now
 
 - Nothing waiting to save → answers immediately and refreshes quietly in the background.

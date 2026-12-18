@@ -106,6 +106,47 @@ class Table {
     return row;
   }
 
+  /**
+   * One column's values for every data row, in a single read. Much cheaper
+   * than rows() on a big tab (used for duplicate checks on ActivityLog).
+   */
+  columnValues(header) {
+    this.colCache_ = this.colCache_ || {};
+    if (this.colCache_[header]) return this.colCache_[header];
+    if (this.rows_) return (this.colCache_[header] = this.rows_.map((r) => r[header]));
+    const t0 = Date.now();
+    const last = this.sheet.getLastRow();
+    const c = this.cols[header];
+    const vals = last < 2 ? [] : this.sheet.getRange(2, c + 1, last - 1, 1).getValues()
+      .map((r) => (r[0] instanceof Date ? r[0].toISOString() : r[0] === null || r[0] === undefined ? '' : String(r[0]).trim()));
+    noteTiming_(`${this.name}.${header}`, Date.now() - t0);
+    this.colCache_[header] = vals;
+    return vals;
+  }
+
+  /**
+   * Visits rows newest-first (bottom up), reading `chunk` rows at a time.
+   * Return false from fn to stop. Lets "today" queries skip old history.
+   */
+  eachFromBottom(fn, chunk) {
+    if (this.rows_) {
+      for (let i = this.rows_.length - 1; i >= 0; i--) if (fn(this.rows_[i]) === false) return;
+      return;
+    }
+    const size = chunk || 400;
+    let end = this.sheet.getLastRow();
+    while (end >= 2) {
+      const start = Math.max(2, end - size + 1);
+      const t0 = Date.now();
+      const vals = this.sheet.getRange(start, 1, end - start + 1, this.width).getValues();
+      noteTiming_(this.name, Date.now() - t0);
+      for (let i = vals.length - 1; i >= 0; i--) {
+        if (fn(this.toObject_(vals[i], start + i)) === false) return;
+      }
+      end = start - 1;
+    }
+  }
+
   /** Changes fields on a cached row without writing; follow with writeColumns(). */
   setFields(row, changes) {
     Object.keys(changes).forEach((k) => {
@@ -149,6 +190,7 @@ class Table {
     this.sheet.getRange(first, 1, matrix.length, this.width).setValues(matrix);
     const objs = matrix.map((vals, i) => this.toObject_(vals, first + i));
     if (this.rows_) Array.prototype.push.apply(this.rows_, objs);
+    if (this.colCache_) Object.keys(this.colCache_).forEach((h) => objs.forEach((o) => this.colCache_[h].push(o[h])));
     return objs;
   }
 

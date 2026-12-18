@@ -147,47 +147,69 @@ function apiUpdateAccount_(operator, p) {
  */
 function apiClaimNext_(operator, p) {
   const account = requireOwnedAccount_(operator, p.account_id, { requireActive: true });
-  return withLock_(() => claimNextCore_(operator, account, {}));
+  return withLock_(() => claimNextCore_(operator, account, {}, p.want));
 }
 
-/** Claims the next target for an account. Caller holds the lock. */
-function claimNextCore_(operator, account, ctx) {
-  {
-    const nowMs = now_().getTime();
-    const iso = new Date(nowMs).toISOString();
-    const ttl = getConfig_().claimTtlMinutes;
-    const table = tableFrom_(ctx, SHEETS.TARGETS);
-    const rows = table.rows();
+/** Live claims this operator holds, oldest first. */
+function heldClaims_(rows, operator, nowMs) {
+  return rows
+    .filter((t) => t.status === 'CLAIMED' && t.claimed_by_id === operator.operator_id && !isClaimExpired_(t, nowMs))
+    .sort((x, y) => (parseTime_(x.claimed_at) || 0) - (parseTime_(y.claimed_at) || 0));
+}
 
-    // One active claim per operator: a repeated request returns the same target.
-    const mine = rows.find((t) => t.status === 'CLAIMED' && t.claimed_by_id === operator.operator_id && !isClaimExpired_(t, nowMs));
-    if (mine) return { target: publicTarget_(mine), reused: true, claimTtlMinutes: ttl };
+/**
+ * Makes sure the operator holds `want` claims (1 or 2): the profile on screen
+ * plus one ready to go, so the next profile appears instantly. Caller holds
+ * the lock. Returns all held targets, oldest first.
+ */
+function claimNextCore_(operator, account, ctx, wantRaw, avoidRaw) {
+  // Profiles the operator just gave back: offered again only if nothing else is left.
+  const avoid = {};
+  (Array.isArray(avoidRaw) ? avoidRaw.slice(0, 50) : []).forEach((id) => { if (typeof id === 'string') avoid[id] = true; });
+  const want = Math.max(1, Math.min(MAX_HELD_CLAIMS, parseInt(wantRaw, 10) || 1));
+  const nowMs = now_().getTime();
+  const iso = new Date(nowMs).toISOString();
+  const ttl = getConfig_().claimTtlMinutes;
+  const table = tableFrom_(ctx, SHEETS.TARGETS);
+  const rows = table.rows();
 
-    // Targets assigned to this account come first; then any target whose
-    // assigned account can't use it (none, paused, removed, operator disabled).
-    const assignable = {};
-    assignableAccounts_(tableFrom_(ctx, SHEETS.ACCOUNTS), tableFrom_(ctx, SHEETS.OPERATORS)).forEach((a) => { assignable[a.account_id] = true; });
-    const seen = {};
-    let ownPick = null;
-    let freePick = null;
-    for (let i = 0; i < rows.length && !ownPick; i++) {
-      const t = rows[i];
-      const username = normalizeUsername_(t.username);
-      if (!username) continue; // invalid row; reported by "Check targets" in the menu
-      if (seen[username]) continue; // duplicate username further down the sheet
-      seen[username] = true;
-      const status = t.status || 'PENDING';
-      const available = status === 'PENDING' || (status === 'CLAIMED' && isClaimExpired_(t, nowMs));
-      if (!available) continue;
-      if (t.assigned_account_id === account.account_id) ownPick = { row: t, username };
-      else if (!freePick && !assignable[t.assigned_account_id]) freePick = { row: t, username };
-    }
-    const next = ownPick || freePick;
-    if (!next) return { target: null, claimTtlMinutes: ttl };
+  const held = heldClaims_(rows, operator, nowMs);
+  const result = (list, reused) => ({
+    target: list.length ? publicTarget_(list[0]) : null,
+    targets: list.map(publicTarget_),
+    reused,
+    claimTtlMinutes: ttl,
+  });
+  if (held.length >= want) return result(held, true);
+  const need = want - held.length;
 
-    table.update(next.row, {
-      target_id: next.row.target_id || newId_('tgt_'),
-      username: next.username,
+  // Targets assigned to this account come first; then any target whose
+  // assigned account can't use it (none, paused, removed, operator disabled).
+  const assignable = {};
+  assignableAccounts_(tableFrom_(ctx, SHEETS.ACCOUNTS), tableFrom_(ctx, SHEETS.OPERATORS)).forEach((a) => { assignable[a.account_id] = true; });
+  const seen = {};
+  const own = [];
+  const free = [];
+  const avoided = [];
+  for (let i = 0; i < rows.length && own.length < need; i++) {
+    const t = rows[i];
+    const username = normalizeUsername_(t.username);
+    if (!username) continue; // invalid row; reported by "Check targets" in the menu
+    if (seen[username]) continue; // duplicate username further down the sheet
+    seen[username] = true;
+    const status = t.status || 'PENDING';
+    const available = status === 'PENDING' || (status === 'CLAIMED' && isClaimExpired_(t, nowMs));
+    if (!available) continue;
+    const mineToTake = t.assigned_account_id === account.account_id || !assignable[t.assigned_account_id];
+    if (mineToTake && avoid[t.target_id]) { avoided.push({ row: t, username }); continue; }
+    if (t.assigned_account_id === account.account_id) own.push({ row: t, username });
+    else if (free.length < need && !assignable[t.assigned_account_id]) free.push({ row: t, username });
+  }
+  const picks = own.concat(free, avoided).slice(0, need);
+  picks.forEach((pick) => {
+    table.update(pick.row, {
+      target_id: pick.row.target_id || newId_('tgt_'),
+      username: pick.username,
       status: 'CLAIMED',
       claimed_by: operator.operator_name,
       claimed_by_id: operator.operator_id,
@@ -195,8 +217,23 @@ function claimNextCore_(operator, account, ctx) {
       claim_expires_at: new Date(nowMs + ttl * 60000).toISOString(),
       updated_at: iso,
     });
-    return { target: publicTarget_(next.row), reused: false, claimTtlMinutes: ttl };
-  }
+  });
+  return result(held.concat(picks.map((x) => x.row)), held.length > 0 && !picks.length);
+}
+
+/** Releases the given claims (or all of the operator's claims). Caller holds the lock. */
+function releaseClaimsCore_(operator, ids, ctx) {
+  const table = tableFrom_(ctx, SHEETS.TARGETS);
+  const wanted = ids ? ids.reduce((m, id) => { m[id] = true; return m; }, {}) : null;
+  const iso = now_().toISOString();
+  const released = [];
+  table.rows().forEach((t) => {
+    if (t.status !== 'CLAIMED' || t.claimed_by_id !== operator.operator_id) return;
+    if (wanted && !wanted[t.target_id]) return;
+    releaseTargetRow_(table, t, iso);
+    released.push(t.target_id);
+  });
+  return released;
 }
 
 /** Extends the operator's claim. If it lapsed but nobody took it, re-claims it. */
@@ -214,21 +251,22 @@ function apiHeartbeat_(operator, p) {
     if (!mineStill && !free) {
       throw new ApiError('CLAIM_LOST', `@${t.username} is no longer yours — another operator has it or it was finished.`);
     }
-    const changes = { status: 'CLAIMED', claimed_by: operator.operator_name, claimed_by_id: operator.operator_id, claim_expires_at: new Date(nowMs + ttl * 60000).toISOString(), updated_at: iso };
+    const expires = new Date(nowMs + ttl * 60000).toISOString();
+    const changes = { status: 'CLAIMED', claimed_by: operator.operator_name, claimed_by_id: operator.operator_id, claim_expires_at: expires, updated_at: iso };
     if (!mineStill) changes.claimed_at = iso;
     table.update(t, changes);
-    return { target: publicTarget_(t), claimTtlMinutes: ttl };
+    // Keep the profile waiting in reserve held too.
+    table.filter((r) => r !== t && r.status === 'CLAIMED' && r.claimed_by_id === operator.operator_id)
+      .forEach((r) => table.update(r, { claim_expires_at: expires, updated_at: iso }));
+    return { target: publicTarget_(t), heldClaims: heldClaims_(table.rows(), operator, nowMs).map(publicTarget_), claimTtlMinutes: ttl };
   });
 }
 
 function apiReleaseClaim_(operator, p) {
-  const targetId = requireId_(p.target_id, 'target_id');
+  const ids = p.all ? null : Array.isArray(p.target_ids) ? p.target_ids.slice(0, 10).map((id) => requireId_(id, 'target_ids')) : [requireId_(p.target_id, 'target_id')];
   return withLock_(() => {
-    const table = new Table(SHEETS.TARGETS);
-    const t = table.find((r) => r.target_id === targetId);
-    if (!t || t.status !== 'CLAIMED' || t.claimed_by_id !== operator.operator_id) return { released: false };
-    releaseTargetRow_(table, t, now_().toISOString());
-    return { released: true };
+    const released = releaseClaimsCore_(operator, ids, {});
+    return { released: released.length > 0, releasedIds: released };
   });
 }
 
@@ -256,7 +294,8 @@ function updateStatusCore_(operator, p, ctx) {
     const accounts = tableFrom_(ctx, SHEETS.ACCOUNTS);
     const acc = requireOwnedAccount_(operator, p.account_id, { table: accounts });
     const activity = tableFrom_(ctx, SHEETS.ACTIVITY);
-    if (activity.find((r) => r.activity_id === activityId)) {
+    const seenIds = activityIdSet_(ctx);
+    if (seenIds[activityId]) {
       return { duplicate: true, targetUpdated: false, activity_id: activityId };
     }
     const targets = tableFrom_(ctx, SHEETS.TARGETS);
@@ -294,11 +333,22 @@ function updateStatusCore_(operator, p, ctx) {
       created_at: clientTimeOrNow_(p.created_at, nowMs),
       notes: fullNotes,
     });
+    seenIds[activityId] = true;
     return { duplicate: false, targetUpdated, reason, target: publicTarget_(t), activity_id: activityId };
   }
 }
 
 // ---------------------------------------------------------------- activity
+
+/** Every activity_id already in the sheet, read from that one column only. */
+function activityIdSet_(ctx) {
+  if (!ctx.activityIds) {
+    const set = {};
+    tableFrom_(ctx, SHEETS.ACTIVITY).columnValues('activity_id').forEach((id) => { if (id) set[id] = true; });
+    ctx.activityIds = set;
+  }
+  return ctx.activityIds;
+}
 
 /**
  * Stores operator-recorded activity (e.g. logged manually or while offline).
@@ -323,8 +373,7 @@ function syncActivityCore_(operator, records, ctx) {
     const accounts = tableFrom_(ctx, SHEETS.ACCOUNTS);
     const activity = tableFrom_(ctx, SHEETS.ACTIVITY);
     const targets = tableFrom_(ctx, SHEETS.TARGETS);
-    const existing = {};
-    activity.rows().forEach((r) => { existing[r.activity_id] = true; });
+    const existing = activityIdSet_(ctx);
 
     const accepted = [];
     const duplicates = [];
@@ -372,7 +421,12 @@ function apiGetState_(operator) {
   return getStateCore_(operator, {});
 }
 
-function getStateCore_(operator, ctx) {
+/**
+ * opts.lite skips today's counts (the ActivityLog scan): used right after a
+ * result is sent, when the extension already knows its own new counts.
+ */
+function getStateCore_(operator, ctx, opts) {
+  const lite = !!(opts && opts.lite);
   const nowMs = now_().getTime();
   const tz = Session.getScriptTimeZone() || 'Etc/UTC';
   const today = Utilities.formatDate(new Date(nowMs), tz, 'yyyy-MM-dd');
@@ -382,37 +436,48 @@ function getStateCore_(operator, ctx) {
 
   const counts = {};
   accounts.forEach((a) => { counts[a.account_id] = { follows: 0, skips: 0, attempted: 0, recorded: 0, total: 0 }; });
-  tableFrom_(ctx, SHEETS.ACTIVITY).rows().forEach((r) => {
-    if (r.operator_id !== operator.operator_id || !counts[r.account_id]) return;
+  // Rows are appended in time order and client timestamps are at most a week
+  // old, so reading from the bottom until rows are >9 days old finds all of
+  // today's activity without reading the whole history.
+  const cutoff = nowMs - MAX_BACKDATE_MS - 2 * 86400000;
+  if (!lite) tableFrom_(ctx, SHEETS.ACTIVITY).eachFromBottom((r) => {
     const t = parseTime_(r.created_at);
-    if (isNaN(t) || Utilities.formatDate(new Date(t), tz, 'yyyy-MM-dd') !== today) return;
+    if (!isNaN(t) && t < cutoff) return false;
+    if (r.operator_id !== operator.operator_id || !counts[r.account_id]) return true;
+    if (isNaN(t) || Utilities.formatDate(new Date(t), tz, 'yyyy-MM-dd') !== today) return true;
     const c = counts[r.account_id];
     c.total++;
     if (r.activity_type === 'FOLLOW' && r.activity_status !== 'ATTEMPTED') c.follows++;
     if (r.activity_type === 'SKIP') c.skips++;
     if (r.activity_status === 'ATTEMPTED') c.attempted++;
     if (r.activity_status === 'RECORDED') c.recorded++;
+    return true;
   });
 
   const targetRows = tableFrom_(ctx, SHEETS.TARGETS).rows();
-  const claim = targetRows.find((t) => t.status === 'CLAIMED' && t.claimed_by_id === operator.operator_id && !isClaimExpired_(t, nowMs));
+  const held = heldClaims_(targetRows, operator, nowMs);
+  const claim = held[0] || null;
   // How many targets are still waiting in each account's own list.
   const targetsLeft = {};
   accounts.forEach((a) => { targetsLeft[a.account_id] = 0; });
   targetRows.forEach((t) => {
     if (t.assigned_account_id in targetsLeft && isPendingTarget_(t)) targetsLeft[t.assigned_account_id]++;
   });
-  return {
+  const base = {
     targetsLeft,
+    currentClaim: claim ? publicTarget_(claim) : null,
+    heldClaims: held.map(publicTarget_),
+    claimTtlMinutes: getConfig_().claimTtlMinutes,
+    serverTime: new Date(nowMs).toISOString(),
+  };
+  if (lite) return Object.assign(base, { lite: true });
+  return Object.assign(base, {
     operator: publicOperator_(operator),
     accounts,
     todayCounts: counts,
     today,
     timeZone: tz,
-    currentClaim: claim ? publicTarget_(claim) : null,
-    claimTtlMinutes: getConfig_().claimTtlMinutes,
-    serverTime: new Date(nowMs).toISOString(),
-  };
+  });
 }
 
 function apiListActivity_(operator, p) {
@@ -420,13 +485,16 @@ function apiListActivity_(operator, p) {
   if (p.account_id) accountId = requireOwnedAccount_(operator, p.account_id).account_id;
   let limit = parseInt(p.limit, 10);
   if (!(limit >= 1 && limit <= 100)) limit = 30;
-  const targets = {};
-  new Table(SHEETS.TARGETS).rows().forEach((t) => { if (t.target_id) targets[t.target_id] = t.username; });
-  const rows = new Table(SHEETS.ACTIVITY)
-    .filter((r) => r.operator_id === operator.operator_id && (!accountId || r.account_id === accountId))
+  // Newest rows are at the bottom: read upwards until we have enough.
+  const found = [];
+  new Table(SHEETS.ACTIVITY).eachFromBottom((r) => {
+    if (r.operator_id === operator.operator_id && (!accountId || r.account_id === accountId)) found.push(r);
+    return found.length < limit * 2;
+  }, 200);
+  const rows = found
     .sort((a, b) => (parseTime_(b.created_at) || 0) - (parseTime_(a.created_at) || 0))
     .slice(0, limit)
-    .map((r) => Object.assign(publicActivity_(r), { target_username: targets[r.target_id] || '' }));
+    .map((r) => Object.assign(publicActivity_(r), { target_username: r.target || '' }));
   return { activity: rows };
 }
 
@@ -443,12 +511,17 @@ function apiSync_(operator, p) {
   const records = Array.isArray(p.records) ? p.records : [];
   // Optional: claim the next target in the same request (after the results above).
   const claimFor = p.claimNext && p.claimNext.account_id ? requireOwnedAccount_(operator, p.claimNext.account_id, { requireActive: true }) : null;
+  const release = Array.isArray(p.release) ? p.release.slice(0, 10).map((id) => requireId_(id, 'release')) : [];
+  const lite = !!p.lite;
   if (statusUpdates.length > MAX_SYNC_BATCH || records.length > MAX_SYNC_BATCH) {
     throw new ApiError('BAD_REQUEST', `Send at most ${MAX_SYNC_BATCH} of each kind at a time.`);
   }
-  if (!statusUpdates.length && !records.length && !claimFor) return { statusResults: [], activity: null, claim: null, state: getStateCore_(operator, {}) };
+  if (!statusUpdates.length && !records.length && !claimFor && !release.length) {
+    return { statusResults: [], activity: null, claim: null, released: [], state: getStateCore_(operator, {}, { lite }) };
+  }
   return withLock_(() => {
     const ctx = {};
+    const released = release.length ? releaseClaimsCore_(operator, release, ctx) : [];
     const statusResults = statusUpdates.map((u) => {
       const id = u && typeof u.activity_id === 'string' ? u.activity_id : '';
       try {
@@ -459,7 +532,7 @@ function apiSync_(operator, p) {
       }
     });
     const activity = records.length ? syncActivityCore_(operator, records, ctx) : null;
-    const claim = claimFor ? claimNextCore_(operator, claimFor, ctx) : null;
-    return { statusResults, activity, claim, state: getStateCore_(operator, ctx) };
+    const claim = claimFor ? claimNextCore_(operator, claimFor, ctx, p.claimNext.want, (p.claimNext.avoid || []).concat(released)) : null;
+    return { statusResults, activity, claim, released, state: getStateCore_(operator, ctx, { lite }) };
   });
 }

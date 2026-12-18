@@ -35,6 +35,9 @@ export function defaultState() {
     selectedAccountId: null,
     session: { state: 'IDLE', startedAt: null, pausedAt: null },
     queueEmptyAt: null, // set when Get next target found nothing
+    upNext: null, // the next profile, already held, shown instantly after a result
+    pendingReleases: [], // target ids being handed back (sent with the next request)
+    givenBack: [], // recently given-back target ids, offered again only when nothing else is left
     currentTarget: null, // { target_id, username, account_id, claimed_at, claim_expires_at, lastHeartbeatAt }
     claimTtlMinutes: DEFAULTS.claimTtlMinutes,
     serverCounts: { localDay: null, serverDay: null, counts: {} },

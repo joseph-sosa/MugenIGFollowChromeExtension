@@ -1,14 +1,18 @@
 // Business logic for the service worker. Dependencies are injected so this
 // module runs under Node tests without Chrome.
 //
-// Reliability rules:
-//  * Every piece of state is read from and written to storage on each
-//    operation — nothing important lives only in memory.
-//  * All operations run one at a time through a queue, so double clicks or an
-//    alarm firing mid-click can't send duplicate requests.
-//  * Records to sync go into an outbox first and are removed only after the
-//    server acknowledges them; the server de-duplicates by activity_id, so a
-//    retry after a crash is always safe.
+// Speed and reliability rules:
+//  * Everything is kept in storage, never only in memory.
+//  * Two lanes. On-screen actions (I followed them, Skip, Give back, Pause,
+//    switch account) change local state through mutate() and answer at once.
+//    Network work runs one request at a time through serialize() and merges
+//    its results into the *current* state when it lands, so nothing a user
+//    did meanwhile is overwritten.
+//  * The operator holds one profile in reserve (upNext), so the next profile
+//    appears the moment a result is given; the result and a fresh reserve go
+//    to the server in one background request.
+//  * Records wait in an outbox until the server acknowledges them; the server
+//    de-duplicates by activity_id, so a retry after a crash is always safe.
 
 import { ALARMS, DEFAULTS, LIMITS } from '../lib/constants.js';
 import { ApiRequestError, isTransient } from '../lib/api-client.js';
@@ -49,6 +53,20 @@ export function createController({
   }
 
   const api = (config, action, payload, opts) => callApi(config, action, payload, opts);
+
+  // Short read-modify-write critical section for storage (never spans a request).
+  let stateLock = Promise.resolve();
+  /** Runs fn(freshState) -> patch | null, commits the patch, returns the new state. */
+  function mutate(fn) {
+    const run = stateLock.then(async () => {
+      const s = await store.getAll();
+      const patch = await fn(s);
+      if (patch && Object.keys(patch).length) await commit(s, patch);
+      return s;
+    });
+    stateLock = run.catch(() => {});
+    return run;
+  }
 
   // ------------------------------------------------------------ helpers
 
@@ -92,7 +110,7 @@ export function createController({
     } else {
       await alarms.clear(ALARMS.SYNC);
     }
-    if (s.currentTarget && s.session.state === 'ACTIVE') {
+    if ((s.currentTarget || s.upNext) && s.session.state === 'ACTIVE') {
       const period = Math.max(1, Math.min(5, Math.floor((s.claimTtlMinutes || DEFAULTS.claimTtlMinutes) / 3)));
       const existing = await alarms.get(ALARMS.HEARTBEAT);
       if (!existing || existing.periodInMinutes !== period) {
@@ -127,8 +145,10 @@ export function createController({
     const pending = s.outbox.filter((i) => i.account_id === accountId && localDayKey(i.createdAt) === today);
     const pendingFollows = pending.filter(isFollow).length;
     const left = (s.serverCounts.targetsLeft || {})[accountId];
+    // The reserve profile is next in line, so it counts as waiting.
+    const reserve = s.upNext && s.upNext.account_id === accountId ? 1 : 0;
     return {
-      targetsLeft: typeof left === 'number' ? left : null,
+      targetsLeft: typeof left === 'number' ? left + reserve : null,
       syncedFollows: server.follows,
       pendingFollows,
       follows: server.follows + pendingFollows,
@@ -164,6 +184,7 @@ export function createController({
       totals: total,
       session: s.session,
       currentTarget: s.currentTarget,
+      upNext: s.upNext ? { username: s.upNext.username } : null,
       queueEmpty: !!s.queueEmptyAt && !s.currentTarget,
       claimTtlMinutes: s.claimTtlMinutes,
       sync: {
@@ -186,30 +207,81 @@ export function createController({
 
   // ---------------------------------------------------------- sync core
 
-  /** Turns getState data into a storage patch (accounts, counts, claim). */
+  /** Target ids this profile must not adopt from the server: finished locally, or being given back. */
+  function excludedTargetIds(s) {
+    const ids = new Set(s.pendingReleases || []);
+    s.outbox.forEach((i) => { if (i.kind === 'updateStatus') ids.add(i.payload.target_id); });
+    s.failed.forEach((i) => { if (i.kind === 'updateStatus') ids.add(i.payload.target_id); });
+    return ids;
+  }
+
+  /**
+   * Lines up the profile on screen (currentTarget) and the reserve (upNext)
+   * with the claims the server says this operator holds. Never resurrects a
+   * profile the operator already answered or gave back.
+   */
+  function reconcileHeld(s, held, accountId) {
+    if (!Array.isArray(held)) return {};
+    const skip = excludedTargetIds(s);
+    const byId = new Map(held.map((t) => [t.target_id, t]));
+    const usable = held.filter((t) => !skip.has(t.target_id));
+    const acc = accountId || (s.currentTarget && s.currentTarget.account_id) || s.selectedAccountId;
+    let current = s.currentTarget;
+    let upNext = s.upNext;
+    if (current && byId.has(current.target_id)) current = { ...current, claim_expires_at: byId.get(current.target_id).claim_expires_at };
+    if (upNext && byId.has(upNext.target_id)) upNext = { ...upNext, claim_expires_at: byId.get(upNext.target_id).claim_expires_at };
+    if (upNext && !byId.has(upNext.target_id)) upNext = null; // reserve expired or was reassigned
+    if (s.session.state === 'ACTIVE') {
+      if (!current && usable.length) {
+        // e.g. after a crash, or the first request after Start
+        const first = usable.find((t) => !upNext || t.target_id !== upNext.target_id) || usable[0];
+        current = { ...first, account_id: acc, lastHeartbeatAt: new Date(now()).toISOString() };
+        if (upNext && upNext.target_id === current.target_id) upNext = null;
+      }
+      if (!upNext) {
+        const spare = usable.find((t) => !current || t.target_id !== current.target_id);
+        if (spare) upNext = { ...spare, account_id: (current && current.account_id) || acc };
+      }
+    }
+    return { currentTarget: current || null, upNext: upNext || null };
+  }
+
+  /** Turns getState data into a storage patch. Lite state carries only claims and list sizes. */
   function statePatch(s, data) {
-    const accounts = Array.isArray(data.accounts) ? data.accounts : [];
-    let selectedAccountId = s.selectedAccountId;
-    if (!accounts.some((a) => a.account_id === selectedAccountId)) {
-      const firstActive = accounts.find((a) => a.status === 'ACTIVE') || accounts[0];
-      selectedAccountId = firstActive ? firstActive.account_id : null;
+    const patch = { claimTtlMinutes: data.claimTtlMinutes || s.claimTtlMinutes };
+    if (Array.isArray(data.accounts)) {
+      const accounts = data.accounts;
+      let selectedAccountId = s.selectedAccountId;
+      if (!accounts.some((a) => a.account_id === selectedAccountId)) {
+        const firstActive = accounts.find((a) => a.status === 'ACTIVE') || accounts[0];
+        selectedAccountId = firstActive ? firstActive.account_id : null;
+      }
+      Object.assign(patch, { accounts, selectedAccountId, operator: data.operator || s.operator });
     }
-    let currentTarget = s.currentTarget;
-    const claim = data.currentClaim;
-    if (claim && (!currentTarget || currentTarget.target_id !== claim.target_id)) {
-      // The sheet says we hold a target this profile forgot about (e.g. after a crash).
-      currentTarget = { ...claim, account_id: (currentTarget && currentTarget.account_id) || selectedAccountId };
-    } else if (claim && currentTarget) {
-      currentTarget = { ...currentTarget, claim_expires_at: claim.claim_expires_at };
+    const targetsLeft = data.targetsLeft || (s.serverCounts && s.serverCounts.targetsLeft) || {};
+    if (data.todayCounts) {
+      patch.serverCounts = { localDay: localDayKey(now()), serverDay: data.today || null, counts: data.todayCounts, targetsLeft };
+    } else {
+      patch.serverCounts = { ...s.serverCounts, targetsLeft };
     }
-    return {
-      operator: data.operator || s.operator,
-      accounts,
-      selectedAccountId,
-      currentTarget,
-      claimTtlMinutes: data.claimTtlMinutes || s.claimTtlMinutes,
-      serverCounts: { localDay: localDayKey(now()), serverDay: data.today || null, counts: data.todayCounts || {}, targetsLeft: data.targetsLeft || {} },
-    };
+    const held = Array.isArray(data.heldClaims) ? data.heldClaims : data.currentClaim ? [data.currentClaim] : [];
+    Object.assign(patch, reconcileHeld({ ...s, ...patch }, held));
+    return patch;
+  }
+
+  /** After a lite sync, add the follows the server just accepted to today's totals. */
+  function bumpCounts(serverCounts, items) {
+    const today = localDayKey(now());
+    const base = serverCounts.localDay === today ? serverCounts : { ...serverCounts, localDay: today, counts: {} };
+    const counts = { ...base.counts };
+    items.forEach((item) => {
+      const c = { follows: 0, skips: 0, attempted: 0, recorded: 0, total: 0, ...(counts[item.account_id] || {}) };
+      c.total++;
+      if (isFollow(item)) c.follows++;
+      if (item.kind === 'updateStatus' && item.payload.status === 'SKIPPED') c.skips++;
+      counts[item.account_id] = c;
+    });
+    return { ...base, counts };
   }
 
   function timingRecord(meta) {
@@ -227,42 +299,20 @@ export function createController({
 
   /**
    * One round trip to Apps Script ("sync" action): sends due outbox items and
-   * gets fresh state back. Records stay in the outbox until acknowledged; the
-   * server ignores activity ids it has already seen, so retrying is safe.
+   * pending releases, optionally tops up the claims (profile + reserve), and
+   * gets state back. Results are merged into the state as it is *when the
+   * reply lands*, so on-screen actions taken meanwhile are kept.
    */
-  async function runSync({ force = false, timeoutMs = DEFAULTS.backgroundTimeoutMs, claimAccountId = null } = {}) {
+  async function runSync({ force = false, timeoutMs = DEFAULTS.backgroundTimeoutMs, claimAccountId = null, want = 2, lite = false } = {}) {
     const s = await store.getAll();
     if (!isConfigured(s.config)) return { s, skipped: 'not_configured' };
     if (s.sync.held && !force) return { s, skipped: 'held' };
 
-    const t = now();
-    const due = dueItems(s.outbox, t, force);
+    const due = dueItems(s.outbox, now(), force);
     const statusItems = due.filter((i) => i.kind === 'updateStatus').slice(0, LIMITS.maxSyncBatch);
     const activityItems = due.filter((i) => i.kind === 'activity').slice(0, LIMITS.maxSyncBatch);
-    let outbox = s.outbox.slice();
-    let failed = s.failed.slice();
-    let log = s.localLog.slice();
-    let held = null;
-    let lastError = null;
-    let sent = 0;
-
-    const succeed = (item, note) => {
-      outbox = outbox.filter((i) => i.id !== item.id);
-      log = updateLog(log, item.id, { sync: 'synced', error: null, note: note || null });
-      sent++;
-    };
-    const handleError = (item, err) => {
-      const kind = classifyError(err);
-      if (kind === 'hold') return;
-      if (kind === 'fail') {
-        outbox = outbox.filter((i) => i.id !== item.id);
-        failed = [...failed, { ...item, lastError: { code: err.code, message: err.message } }];
-        log = updateLog(log, item.id, { sync: 'failed', error: err.message });
-      } else {
-        outbox = outbox.map((i) => (i.id === item.id ? withRetry(i, err, t) : i));
-        log = updateLog(log, item.id, { error: err.message });
-      }
-    };
+    const releases = (s.pendingReleases || []).slice(0, 10);
+    const sentItems = [...statusItems, ...activityItems];
 
     let meta = {};
     let data;
@@ -270,71 +320,120 @@ export function createController({
       data = await api(s.config, 'sync', {
         statusUpdates: statusItems.map((i) => i.payload),
         records: activityItems.map((i) => i.payload),
-        ...(claimAccountId ? { claimNext: { account_id: claimAccountId } } : {}),
+        ...(releases.length ? { release: releases } : {}),
+        ...(claimAccountId ? { claimNext: { account_id: claimAccountId, want, avoid: s.givenBack || [] } } : {}),
+        ...(lite ? { lite: true } : {}),
       }, { timeoutMs, onMeta: (m) => { meta = m; } });
     } catch (raw) {
       const err = raw.code === 'BAD_REQUEST' && /unknown action/i.test(raw.message)
         ? new ApiRequestError('SERVER_OUTDATED', 'The Apps Script is older than this extension. Ask the project owner to run "npm run deploy".')
         : raw;
-      if (classifyError(err) === 'hold') held = { code: err.code, message: err.message };
-      [...statusItems, ...activityItems].forEach((item) => handleError(item, err));
-      lastError = { code: err.code, message: err.message, at: new Date(now()).toISOString() };
-      await commit(s, {
-        outbox, failed, localLog: log,
-        sync: { ...s.sync, lastAttemptAt: new Date(now()).toISOString(), lastError, held: held || (classifyError(err) === 'hold' ? held : s.sync.held), lastTiming: timingRecord(meta) || s.sync.lastTiming || null },
+      const kind = classifyError(err);
+      const t = now();
+      const fresh = await mutate((f) => {
+        const ids = new Set(sentItems.map((i) => i.id));
+        let outbox = f.outbox;
+        let failed = f.failed;
+        let log = f.localLog;
+        if (kind === 'fail') {
+          const gone = f.outbox.filter((i) => ids.has(i.id));
+          outbox = f.outbox.filter((i) => !ids.has(i.id));
+          failed = [...f.failed, ...gone.map((i) => ({ ...i, lastError: { code: err.code, message: err.message } }))];
+          gone.forEach((i) => { log = updateLog(log, i.id, { sync: 'failed', error: err.message }); });
+        } else if (kind === 'retry') {
+          outbox = f.outbox.map((i) => (ids.has(i.id) ? withRetry(i, err, t) : i));
+          sentItems.forEach((i) => { log = updateLog(log, i.id, { error: err.message }); });
+        }
+        return {
+          outbox, failed, localLog: log,
+          sync: { ...f.sync, lastAttemptAt: new Date(t).toISOString(), lastError: { code: err.code, message: err.message, at: new Date(t).toISOString() }, held: kind === 'hold' ? { code: err.code, message: err.message } : f.sync.held, lastTiming: timingRecord(meta) || f.sync.lastTiming || null },
+        };
       });
-      await scheduleRetry(s);
+      await scheduleRetry(fresh);
       err.meta = meta;
       throw err;
     }
 
+    // Work out each item's outcome first, then merge into fresh state.
+    const ok = new Map(); // id -> note
+    const errors = new Map(); // id -> ApiRequestError
     const results = new Map((data.statusResults || []).map((r) => [r.activity_id, r]));
     statusItems.forEach((item) => {
       const r = results.get(item.id);
-      if (!r) return handleError(item, new ApiRequestError('INTERNAL', 'The server did not confirm this record.'));
-      if (!r.ok) return handleError(item, new ApiRequestError(r.error.code, r.error.message));
-      const note = r.targetUpdated === false && r.reason && !r.duplicate
+      if (!r) errors.set(item.id, new ApiRequestError('INTERNAL', 'The server did not confirm this record.'));
+      else if (!r.ok) errors.set(item.id, new ApiRequestError(r.error.code, r.error.message));
+      else ok.set(item.id, { duplicate: !!r.duplicate, note: r.targetUpdated === false && r.reason && !r.duplicate
         ? (r.reason === 'CLAIM_LOST' ? 'Saved, but another operator had taken this target.' : 'Saved; target was already finished.')
-        : null;
-      succeed(item, note);
+        : null });
     });
     if (activityItems.length) {
       const a = data.activity || {};
-      const ok = new Set([...(a.accepted || []), ...(a.duplicates || [])]);
+      const dup = new Set(a.duplicates || []);
+      const accepted = new Set(a.accepted || []);
       const rejected = new Map((a.rejected || []).map((x) => [x.activity_id, x]));
       activityItems.forEach((item) => {
-        if (ok.has(item.id)) succeed(item);
-        else if (rejected.has(item.id)) {
-          const x = rejected.get(item.id);
-          handleError(item, new ApiRequestError(x.code || 'BAD_REQUEST', x.message || 'Rejected by the server.'));
-        } else handleError(item, new ApiRequestError('INTERNAL', 'The server did not confirm this record.'));
+        if (accepted.has(item.id) || dup.has(item.id)) ok.set(item.id, { duplicate: dup.has(item.id), note: null });
+        else if (rejected.has(item.id)) errors.set(item.id, new ApiRequestError(rejected.get(item.id).code || 'BAD_REQUEST', rejected.get(item.id).message || 'Rejected by the server.'));
+        else errors.set(item.id, new ApiRequestError('INTERNAL', 'The server did not confirm this record.'));
       });
     }
 
-    const iso = new Date(now()).toISOString();
-    const claimPatch = {};
-    if (claimAccountId && data.claim) {
-      if (data.claim.target) {
-        claimPatch.currentTarget = { ...data.claim.target, account_id: claimAccountId, lastHeartbeatAt: iso };
-        claimPatch.queueEmptyAt = null;
-      } else {
-        claimPatch.queueEmptyAt = iso;
+    const t = now();
+    const iso = new Date(t).toISOString();
+    const fresh = await mutate((f) => {
+      let outbox = f.outbox;
+      let failed = f.failed;
+      let log = f.localLog;
+      const counted = [];
+      sentItems.forEach((item) => {
+        if (ok.has(item.id)) {
+          outbox = outbox.filter((i) => i.id !== item.id);
+          log = updateLog(log, item.id, { sync: 'synced', error: null, note: ok.get(item.id).note });
+          if (!ok.get(item.id).duplicate) counted.push(item);
+        } else if (errors.has(item.id)) {
+          const err = errors.get(item.id);
+          const kind = classifyError(err);
+          if (kind === 'fail') {
+            outbox = outbox.filter((i) => i.id !== item.id);
+            failed = [...failed, { ...item, lastError: { code: err.code, message: err.message } }];
+            log = updateLog(log, item.id, { sync: 'failed', error: err.message });
+          } else if (kind === 'retry') {
+            outbox = outbox.map((i) => (i.id === item.id ? withRetry(i, err, t) : i));
+            log = updateLog(log, item.id, { error: err.message });
+          }
+        }
+      });
+      const releasedNow = new Set([...(data.released || []), ...releases]);
+      const base = {
+        ...f, outbox, failed, localLog: log,
+        pendingReleases: (f.pendingReleases || []).filter((id) => !releasedNow.has(id)),
+      };
+      const patch = { outbox, failed, localLog: log, pendingReleases: base.pendingReleases };
+      if (data.state) {
+        Object.assign(patch, statePatch(base, data.state));
+        if (!data.state.todayCounts && counted.length) patch.serverCounts = bumpCounts(patch.serverCounts || f.serverCounts, counted);
       }
-      if (data.claim.claimTtlMinutes) claimPatch.claimTtlMinutes = data.claim.claimTtlMinutes;
-    }
-    await commit(s, {
-      outbox, failed, localLog: log,
-      ...(data.state ? statePatch(s, data.state) : {}),
-      ...claimPatch,
-      sync: { ...s.sync, lastAttemptAt: iso, lastSyncAt: iso, lastError: null, held: null, lastTiming: timingRecord(meta) || s.sync.lastTiming || null },
+      if (claimAccountId && data.claim) {
+        const held = data.claim.targets || (data.claim.target ? [data.claim.target] : []);
+        Object.assign(patch, reconcileHeld({ ...base, ...patch }, held, claimAccountId));
+        patch.queueEmptyAt = held.filter((x) => !excludedTargetIds(base).has(x.target_id)).length ? null : iso;
+        if (data.claim.claimTtlMinutes) patch.claimTtlMinutes = data.claim.claimTtlMinutes;
+      }
+      patch.sync = { ...f.sync, lastAttemptAt: iso, lastSyncAt: iso, lastError: null, held: null, lastTiming: timingRecord(meta) || f.sync.lastTiming || null };
+      return patch;
     });
-    await scheduleRetry(s);
-    return { s, sent, meta };
+    await scheduleRetry(fresh);
+    return { s: fresh, sent: ok.size, meta };
   }
 
   /** Queues a background update; never blocks the caller. */
-  function kickSync() {
-    serialize(() => runSync().catch(() => {}), 'automatic update');
+  function kickSync(opts, name = 'automatic update') {
+    return serialize(() => runSync(opts).catch(() => {}), name);
+  }
+
+  /** Tops up the profile on screen + reserve for the selected account (one request). */
+  function refill(accountId, { lite = true } = {}) {
+    return serialize(() => runSync({ force: true, claimAccountId: accountId, want: 2, lite }), 'getting the next profile');
   }
 
   // -------------------------------------------------- "Update now" (user)
@@ -416,9 +515,9 @@ export function createController({
       const s = await store.getAll();
       const last = s.sync.lastTiming;
       const detail = last && last.serverMs !== null ? ` (Apps Script ${secs(last.serverMs)}, lock wait ${secs(last.lockWaitMs)})` : '';
-      await serialize(async () => commit(await store.getAll(), { notice: { kind: 'warning', text: `Update finished after ${secs(clockNow() - startedAt)}${detail}. Everything is saved.`, trace } }));
+      await mutate(() => ({ notice: { kind: 'warning', text: `Update finished after ${secs(clockNow() - startedAt)}${detail}. Everything is saved.`, trace } }));
     }, async (e) => {
-      await serialize(async () => commit(await store.getAll(), { notice: { kind: 'error', text: `Update failed after ${secs(clockNow() - startedAt)}: ${e.message}`, trace: buildTrace({ phase, startedAt, s0, err: e }) } }));
+      await mutate(() => ({ notice: { kind: 'error', text: `Update failed after ${secs(clockNow() - startedAt)}: ${e.message}`, trace: buildTrace({ phase, startedAt, s0, err: e }) } }));
     });
     const err = new UserError('UPDATE_SLOW', `Update is taking longer than ${secs(updateDeadlineMs)} — it will keep going in the background.`);
     err.trace = trace;
@@ -426,6 +525,54 @@ export function createController({
   }
 
   // ------------------------------------------------------------ actions
+
+  function goalReached(s, accountId) {
+    const goal = (s.config && s.config.dailyGoal) || DEFAULTS.dailyGoal;
+    return countsFor(s, accountId).follows >= goal;
+  }
+
+  /** Builds the outbox item + local log entry for a result on the profile on screen. */
+  function resultRecords(s, target, status, notes) {
+    const id = uuid();
+    const iso = new Date(now()).toISOString();
+    const payload = {
+      target_id: target.target_id,
+      status,
+      account_id: target.account_id,
+      activity_id: id,
+      created_at: iso,
+      notes: typeof notes === 'string' ? notes.slice(0, 500) : '',
+    };
+    const acc = s.accounts.find((a) => a.account_id === target.account_id);
+    return {
+      item: { ...makeItem({ kind: 'updateStatus', payload, accountId: target.account_id, now: now() }), label: `@${target.username}` },
+      entry: logEntry({
+        activity_id: id,
+        account_id: target.account_id,
+        account_username: acc ? acc.username : '',
+        target_username: target.username,
+        activity_type: { FOLLOWED: 'FOLLOW', SKIPPED: 'SKIP', ERROR: 'FLAG_ERROR' }[status],
+        activity_status: status === 'ERROR' ? 'ATTEMPTED' : 'COMPLETED',
+        source: 'target',
+        created_at: iso,
+      }),
+    };
+  }
+
+  /** Shows the reserve profile immediately, if there is one. */
+  function promoteReserve(s) {
+    if (!s.upNext) return null;
+    return { currentTarget: { ...s.upNext, lastHeartbeatAt: new Date(now()).toISOString() }, upNext: null, queueEmptyAt: null };
+  }
+
+  /** Loads a profile when none was waiting in reserve; reports failures as a notice. */
+  async function loadProfile(accountId, lite) {
+    try {
+      await refill(accountId, { lite });
+    } catch (err) {
+      await mutate(() => ({ notice: { kind: 'warning', text: `Couldn\u2019t load the next profile: ${err.message}` } }));
+    }
+  }
 
   const actions = {
     async getView() {
@@ -442,21 +589,23 @@ export function createController({
       }
       // Check the details work before saving them.
       const pinged = await api(config, 'registerOperator', settings.operatorName ? { operator_name: settings.operatorName } : {});
-      const changedOperator = !s.config || s.config.operatorId !== config.operatorId;
-      const patch = {
-        config,
-        operator: pinged.operator,
-        sync: { ...s.sync, held: null, lastError: null },
-        notice: { kind: 'success', text: `Connected as ${pinged.operator.operator_name}.` },
-      };
-      if (changedOperator) {
-        // A different operator on this profile: don't carry over the previous one's local data.
-        Object.assign(patch, { accounts: [], selectedAccountId: null, currentTarget: null, serverCounts: { localDay: null, serverDay: null, counts: {} }, session: { state: 'IDLE', startedAt: null, pausedAt: null }, localLog: [] });
-        if (s.outbox.length) patch.notice = { kind: 'warning', text: `Connected as ${pinged.operator.operator_name}. ${s.outbox.length} unsaved record(s) from the previous operator were kept and will be retried.` };
-      }
-      await commit(s, patch);
+      await mutate((f) => {
+        const changedOperator = !f.config || f.config.operatorId !== config.operatorId;
+        const patch = {
+          config,
+          operator: pinged.operator,
+          sync: { ...f.sync, held: null, lastError: null },
+          notice: { kind: 'success', text: `Connected as ${pinged.operator.operator_name}.` },
+        };
+        if (changedOperator) {
+          // A different operator on this profile: don't carry over the previous one's local data.
+          Object.assign(patch, { accounts: [], selectedAccountId: null, currentTarget: null, upNext: null, pendingReleases: [], serverCounts: { localDay: null, serverDay: null, counts: {} }, session: { state: 'IDLE', startedAt: null, pausedAt: null }, localLog: [] });
+          if (f.outbox.length) patch.notice = { kind: 'warning', text: `Connected as ${pinged.operator.operator_name}. ${f.outbox.length} unsaved record(s) from the previous operator were kept and will be retried.` };
+        }
+        return patch;
+      });
       kickSync();
-      return s;
+      return store.getAll();
     },
 
     async syncNow() {
@@ -464,17 +613,29 @@ export function createController({
     },
 
     async dismissNotice() {
-      const s = await store.getAll();
-      return commit(s, { notice: null });
+      return mutate(() => ({ notice: null }));
     },
 
     async selectAccount({ accountId }) {
-      const s = await store.getAll();
-      if (!s.accounts.some((a) => a.account_id === accountId)) throw new UserError('NOT_FOUND', 'That account is not in your list.');
-      if (s.currentTarget && s.currentTarget.account_id !== accountId) {
-        throw new UserError('TARGET_OPEN', `Finish or release @${s.currentTarget.username} before switching accounts.`);
-      }
-      return commit(s, { selectedAccountId: accountId });
+      let released = false;
+      const s = await mutate((f) => {
+        if (!f.accounts.some((a) => a.account_id === accountId)) throw new UserError('NOT_FOUND', 'That account is not in your list.');
+        if (f.currentTarget && f.currentTarget.account_id !== accountId) {
+          throw new UserError('TARGET_OPEN', `Finish or give back @${f.currentTarget.username} before switching accounts.`);
+        }
+        const patch = { selectedAccountId: accountId, queueEmptyAt: null };
+        if (f.upNext && f.upNext.account_id !== accountId) {
+          // The reserve belongs to the old account: hand it back.
+          patch.pendingReleases = [...(f.pendingReleases || []), f.upNext.target_id];
+          patch.upNext = null;
+          released = true;
+        }
+        return patch;
+      });
+      if (released) kickSync();
+      // Get a reserve ready for the new account straight away.
+      if (s.session.state === 'ACTIVE' && !s.currentTarget) loadProfile(accountId, true);
+      return s;
     },
 
     async addAccount({ username }) {
@@ -483,13 +644,11 @@ export function createController({
       const u = normalizeUsername(username);
       if (!u) throw new UserError('BAD_REQUEST', 'Enter a valid Instagram username (letters, numbers, periods and underscores).');
       const r = await api(s.config, 'registerAccount', { username: u });
-      const accounts = [...s.accounts.filter((a) => a.account_id !== r.account.account_id), r.account];
-      await commit(s, {
-        accounts,
-        selectedAccountId: s.selectedAccountId || r.account.account_id,
+      return mutate((f) => ({
+        accounts: [...f.accounts.filter((a) => a.account_id !== r.account.account_id), r.account],
+        selectedAccountId: f.selectedAccountId || r.account.account_id,
         notice: { kind: 'success', text: r.created ? `Added @${u}.` : `@${u} is already in your list.` },
-      });
-      return s;
+      }));
     },
 
     async setAccountStatus({ accountId, status }) {
@@ -497,187 +656,182 @@ export function createController({
       requireConfigured(s);
       if (!['ACTIVE', 'PAUSED', 'REMOVED'].includes(status)) throw new UserError('BAD_REQUEST', 'Unknown status.');
       if (status !== 'ACTIVE' && s.currentTarget && s.currentTarget.account_id === accountId) {
-        throw new UserError('TARGET_OPEN', `Finish or release @${s.currentTarget.username} first.`);
+        throw new UserError('TARGET_OPEN', `Finish or give back @${s.currentTarget.username} first.`);
       }
       const r = await api(s.config, 'updateAccount', { account_id: accountId, status });
-      let accounts = s.accounts.map((a) => (a.account_id === accountId ? r.account : a));
-      let selectedAccountId = s.selectedAccountId;
-      if (status === 'REMOVED') {
-        accounts = accounts.filter((a) => a.account_id !== accountId);
-        if (selectedAccountId === accountId) selectedAccountId = (accounts.find((a) => a.status === 'ACTIVE') || accounts[0] || {}).account_id || null;
-      }
-      return commit(s, { accounts, selectedAccountId });
+      return mutate((f) => {
+        let accounts = f.accounts.map((a) => (a.account_id === accountId ? r.account : a));
+        let selectedAccountId = f.selectedAccountId;
+        const patch = {};
+        if (status === 'REMOVED') {
+          accounts = accounts.filter((a) => a.account_id !== accountId);
+          if (selectedAccountId === accountId) selectedAccountId = (accounts.find((a) => a.status === 'ACTIVE') || accounts[0] || {}).account_id || null;
+        }
+        if (status !== 'ACTIVE' && f.upNext && f.upNext.account_id === accountId) {
+          patch.pendingReleases = [...(f.pendingReleases || []), f.upNext.target_id];
+          patch.upNext = null;
+        }
+        return { ...patch, accounts, selectedAccountId };
+      });
     },
 
-    /** next: also load the first profile, so Start is a single click. */
+    /** next: also load the first profile (and a reserve), so Start is a single click. */
     async startSession({ next } = {}) {
-      const s = await store.getAll();
-      requireConfigured(s);
-      const acc = selectedAccount(s);
-      if (!acc) throw new UserError('NO_ACCOUNT', 'Add or select an Instagram account first.');
-      if (acc.status !== 'ACTIVE') throw new UserError('ACCOUNT_INACTIVE', `@${acc.username} is paused. Set it to active first.`);
-      const iso = new Date(now()).toISOString();
-      await commit(s, { session: { state: 'ACTIVE', startedAt: s.session.state === 'ACTIVE' ? s.session.startedAt : iso, pausedAt: null } });
-      if (next && !s.currentTarget) return actions.claimNext();
-      return s;
-    },
-
-    async pauseSession() {
-      const s = await store.getAll();
-      const patch = { session: { ...s.session, state: 'PAUSED', pausedAt: new Date(now()).toISOString() } };
-      if (s.currentTarget) {
-        // Pausing means stepping away: hand the target back so the other operator can take it.
-        try {
-          await api(s.config, 'releaseClaim', { target_id: s.currentTarget.target_id });
-        } catch {
-          /* it will expire on its own */
-        }
-        patch.currentTarget = null;
-        patch.notice = { kind: 'info', text: `Session paused. @${s.currentTarget.username} was returned to the queue.` };
-      }
-      return commit(s, patch);
-    },
-
-    async claimNext() {
-      const s = await store.getAll();
-      requireConfigured(s);
-      if (s.session.state !== 'ACTIVE') throw new UserError('NO_SESSION', 'Start a session first.');
-      if (s.currentTarget) return s;
-      const acc = selectedAccount(s);
-      if (!acc) throw new UserError('NO_ACCOUNT', 'Select an Instagram account first.');
-      const r = await api(s.config, 'claimNext', { account_id: acc.account_id });
-      // The Today card shows the empty-list state itself, so no banner here.
-      if (!r.target) return commit(s, { queueEmptyAt: new Date(now()).toISOString(), claimTtlMinutes: r.claimTtlMinutes || s.claimTtlMinutes });
-      return commit(s, {
-        currentTarget: { ...r.target, account_id: acc.account_id, lastHeartbeatAt: new Date(now()).toISOString() },
-        queueEmptyAt: null,
-        claimTtlMinutes: r.claimTtlMinutes || s.claimTtlMinutes,
-        notice: null,
+      const s = await mutate((f) => {
+        requireConfigured(f);
+        const acc = selectedAccount(f);
+        if (!acc) throw new UserError('NO_ACCOUNT', 'Add or select an Instagram account first.');
+        if (acc.status !== 'ACTIVE') throw new UserError('ACCOUNT_INACTIVE', `@${acc.username} is paused. Set it to active first.`);
+        const iso = new Date(now()).toISOString();
+        const patch = { session: { state: 'ACTIVE', startedAt: f.session.state === 'ACTIVE' ? f.session.startedAt : iso, pausedAt: null } };
+        if (next && !f.currentTarget) Object.assign(patch, promoteReserve(f) || {});
+        return patch;
       });
-    },
-
-    /** Operator reports what they did with the current target. */
-    /**
-     * next: in the same request that sends this result, claim the next
-     * profile, so the operator sees the next name after one round trip. The
-     * result is saved locally first either way.
-     */
-    async completeTarget({ status, notes, next }) {
-      const s = await store.getAll();
-      requireConfigured(s);
-      if (!FINAL_STATUSES.includes(status)) throw new UserError('BAD_REQUEST', 'Unknown result.');
-      const target = s.currentTarget;
-      if (!target) throw new UserError('NO_TARGET', 'There is no current target.');
-      const id = uuid();
-      const iso = new Date(now()).toISOString();
-      const payload = {
-        target_id: target.target_id,
-        status,
-        account_id: target.account_id,
-        activity_id: id,
-        created_at: iso,
-        notes: typeof notes === 'string' ? notes.slice(0, 500) : '',
-      };
-      const acc = s.accounts.find((a) => a.account_id === target.account_id);
-      const item = { ...makeItem({ kind: 'updateStatus', payload, accountId: target.account_id, now: now() }), label: `@${target.username}` };
-      await commit(s, {
-        outbox: enqueue(s.outbox, item),
-        currentTarget: null,
-        localLog: pushLog(s.localLog, logEntry({
-          activity_id: id,
-          account_id: target.account_id,
-          account_username: acc ? acc.username : '',
-          target_username: target.username,
-          activity_type: { FOLLOWED: 'FOLLOW', SKIPPED: 'SKIP', ERROR: 'FLAG_ERROR' }[status],
-          activity_status: status === 'ERROR' ? 'ATTEMPTED' : 'COMPLETED',
-          source: 'target',
-          created_at: iso,
-        })),
-      });
-      if (next && s.session.state === 'ACTIVE') {
-        // One request: send the result and claim the next profile together.
-        try {
-          await runSync({ force: true, claimAccountId: target.account_id });
-        } catch (err) {
-          await commit(await store.getAll(), { notice: { kind: 'warning', text: `Saved on this computer. Couldn\u2019t load the next profile: ${err.message}` } });
-        }
-        return store.getAll();
-      }
-      kickSync();
+      if (next && !s.currentTarget) await loadProfile(s.selectedAccountId, false);
+      else if (next && !s.upNext) refill(s.selectedAccountId).catch(() => {});
       return store.getAll();
     },
 
-    async releaseTarget() {
-      const s = await store.getAll();
-      if (!s.currentTarget) return s;
-      const name = s.currentTarget.username;
-      let text = `@${name} was returned to the queue.`;
-      try {
-        await api(s.config, 'releaseClaim', { target_id: s.currentTarget.target_id });
-      } catch {
-        text = `@${name} was cleared here and will return to the queue when its claim expires.`;
+    async pauseSession() {
+      const s = await mutate((f) => {
+        const ids = [f.currentTarget, f.upNext].filter(Boolean).map((t) => t.target_id);
+        const patch = { session: { ...f.session, state: 'PAUSED', pausedAt: new Date(now()).toISOString() }, currentTarget: null, upNext: null };
+        if (ids.length) patch.pendingReleases = [...(f.pendingReleases || []), ...ids];
+        // Pausing means stepping away: hand the profiles back so the other operator can take them.
+        if (f.currentTarget) patch.notice = { kind: 'info', text: `Session paused. @${f.currentTarget.username} was returned to the queue.` };
+        return patch;
+      });
+      if ((s.pendingReleases || []).length) kickSync({ force: true });
+      return s;
+    },
+
+    /** Get next target: shows the reserve instantly, otherwise loads one. */
+    async claimNext() {
+      const s = await mutate((f) => {
+        requireConfigured(f);
+        if (f.session.state !== 'ACTIVE') throw new UserError('NO_SESSION', 'Start a session first.');
+        if (f.currentTarget) return null;
+        if (!selectedAccount(f)) throw new UserError('NO_ACCOUNT', 'Select an Instagram account first.');
+        return promoteReserve(f);
+      });
+      if (!s.currentTarget) await loadProfile(s.selectedAccountId, true);
+      else if (!s.upNext) refill(s.selectedAccountId).catch(() => {});
+      return store.getAll();
+    },
+
+    /**
+     * Operator reports what they did with the profile on screen. With next,
+     * the reserve profile appears immediately; the result and a new reserve go
+     * to the server together in the background.
+     */
+    async completeTarget({ status, notes, next }) {
+      if (!FINAL_STATUSES.includes(status)) throw new UserError('BAD_REQUEST', 'Unknown result.');
+      let accountId = null;
+      let release = false;
+      const s = await mutate((f) => {
+        requireConfigured(f);
+        const target = f.currentTarget;
+        if (!target) throw new UserError('NO_TARGET', 'There is no profile on screen.');
+        accountId = target.account_id;
+        const { item, entry } = resultRecords(f, target, status, notes);
+        const patch = { outbox: enqueue(f.outbox, item), localLog: pushLog(f.localLog, entry), currentTarget: null };
+        if (next && f.session.state === 'ACTIVE') {
+          Object.assign(patch, promoteReserve(f) || {});
+        } else if (f.upNext) {
+          // Goal reached (no next): give the reserve back.
+          patch.pendingReleases = [...(f.pendingReleases || []), f.upNext.target_id];
+          patch.upNext = null;
+          release = true;
+        }
+        return patch;
+      });
+      if (next && s.session.state === 'ACTIVE') {
+        if (s.currentTarget) refill(accountId).catch(() => {}); // instant: result + new reserve in the background
+        else await loadProfile(accountId, true); // no reserve yet: one request does both
+      } else {
+        kickSync(release ? { force: true } : undefined);
       }
-      return commit(s, { currentTarget: null, notice: { kind: 'info', text } });
+      return store.getAll();
+    },
+
+    /** Give this profile back: the reserve takes its place immediately. */
+    async releaseTarget() {
+      let name = null;
+      const s = await mutate((f) => {
+        if (!f.currentTarget) return null;
+        name = f.currentTarget.username;
+        const patch = {
+          pendingReleases: [...(f.pendingReleases || []), f.currentTarget.target_id],
+          // Don't offer it straight back to this operator while other profiles are waiting.
+          givenBack: [f.currentTarget.target_id, ...(f.givenBack || [])].slice(0, 20),
+          currentTarget: null,
+          notice: { kind: 'info', text: `@${name} was returned to the queue.` },
+        };
+        if (f.session.state === 'ACTIVE') Object.assign(patch, promoteReserve(f) || {});
+        return patch;
+      });
+      if (name === null) return s;
+      if (s.session.state === 'ACTIVE') {
+        if (s.currentTarget) refill(s.currentTarget.account_id).catch(() => {});
+        else await loadProfile(s.selectedAccountId, true);
+      } else {
+        kickSync({ force: true });
+      }
+      return store.getAll();
     },
 
     /** Activity done outside the target workflow, entered by the operator. */
     async recordManual({ activityType, targetUsername, notes, accountId }) {
-      const s = await store.getAll();
-      requireConfigured(s);
-      const accId = accountId || s.selectedAccountId;
-      const acc = s.accounts.find((a) => a.account_id === accId);
-      if (!acc) throw new UserError('NO_ACCOUNT', 'Select an Instagram account first.');
       if (!ACTIVITY_TYPES.includes(activityType)) throw new UserError('BAD_REQUEST', 'Choose what you did.');
       let username = '';
       if (targetUsername) {
         username = normalizeUsername(targetUsername);
         if (!username) throw new UserError('BAD_REQUEST', 'That Instagram username is not valid.');
       }
-      const id = uuid();
-      const iso = new Date(now()).toISOString();
-      const payload = {
-        activity_id: id,
-        account_id: acc.account_id,
-        activity_type: activityType,
-        activity_status: 'RECORDED',
-        created_at: iso,
-        target_username: username,
-        notes: typeof notes === 'string' ? notes.slice(0, 500) : '',
-      };
-      const item = { ...makeItem({ kind: 'activity', payload, accountId: acc.account_id, now: now() }), label: username ? `@${username}` : 'Manual entry' };
-      await commit(s, {
-        outbox: enqueue(s.outbox, item),
-        localLog: pushLog(s.localLog, logEntry({
+      const s = await mutate((f) => {
+        requireConfigured(f);
+        const acc = f.accounts.find((a) => a.account_id === (accountId || f.selectedAccountId));
+        if (!acc) throw new UserError('NO_ACCOUNT', 'Select an Instagram account first.');
+        const id = uuid();
+        const iso = new Date(now()).toISOString();
+        const payload = {
           activity_id: id,
           account_id: acc.account_id,
-          account_username: acc.username,
-          target_username: username,
           activity_type: activityType,
           activity_status: 'RECORDED',
-          source: 'manual',
           created_at: iso,
-        })),
+          target_username: username,
+          notes: typeof notes === 'string' ? notes.slice(0, 500) : '',
+        };
+        const item = { ...makeItem({ kind: 'activity', payload, accountId: acc.account_id, now: now() }), label: username ? `@${username}` : 'Manual entry' };
+        return {
+          outbox: enqueue(f.outbox, item),
+          localLog: pushLog(f.localLog, logEntry({
+            activity_id: id, account_id: acc.account_id, account_username: acc.username, target_username: username,
+            activity_type: activityType, activity_status: 'RECORDED', source: 'manual', created_at: iso,
+          })),
+        };
       });
       kickSync();
       return s;
     },
 
     async retryFailed({ id }) {
-      const s = await store.getAll();
-      const item = s.failed.find((f) => f.id === id);
-      if (!item) return s;
-      await commit(s, {
-        failed: s.failed.filter((f) => f.id !== id),
-        outbox: enqueue(s.outbox, { ...item, attempts: 0, nextAttemptAt: now(), lastError: null }),
-        localLog: updateLog(s.localLog, id, { sync: 'pending', error: null }),
+      const s = await mutate((f) => {
+        const item = f.failed.find((x) => x.id === id);
+        if (!item) return null;
+        return {
+          failed: f.failed.filter((x) => x.id !== id),
+          outbox: enqueue(f.outbox, { ...item, attempts: 0, nextAttemptAt: now(), lastError: null }),
+          localLog: updateLog(f.localLog, id, { sync: 'pending', error: null }),
+        };
       });
       kickSync();
       return s;
     },
 
     async dismissFailed({ id }) {
-      const s = await store.getAll();
-      return commit(s, { failed: s.failed.filter((f) => f.id !== id) });
+      return mutate((f) => ({ failed: f.failed.filter((x) => x.id !== id) }));
     },
 
     /** Server history for an account, plus anything still waiting locally. */
@@ -697,20 +851,37 @@ export function createController({
     },
   };
 
+  /** On-screen actions answer from local state and never wait behind requests. */
+  const LOCAL_ACTIONS = new Set(['dismissNotice', 'selectAccount', 'startSession', 'pauseSession', 'claimNext', 'completeTarget', 'releaseTarget', 'recordManual', 'retryFailed', 'dismissFailed']);
+
   // ----------------------------------------------------- alarm handlers
 
   async function heartbeatTick() {
     const s = await store.getAll();
-    if (!s.currentTarget || s.session.state !== 'ACTIVE' || !isConfigured(s.config)) {
+    const target = s.currentTarget || s.upNext;
+    if (!target || s.session.state !== 'ACTIVE' || !isConfigured(s.config)) {
       await ensureAlarms(s);
       return;
     }
     try {
-      const r = await api(s.config, 'heartbeat', { target_id: s.currentTarget.target_id }, { timeoutMs: DEFAULTS.heartbeatTimeoutMs });
-      await commit(s, { currentTarget: { ...s.currentTarget, claim_expires_at: r.target.claim_expires_at, lastHeartbeatAt: new Date(now()).toISOString() } });
+      const r = await api(s.config, 'heartbeat', { target_id: target.target_id }, { timeoutMs: DEFAULTS.heartbeatTimeoutMs });
+      const held = r.heldClaims || [r.target];
+      await mutate((f) => {
+        const byId = new Map(held.map((t) => [t.target_id, t]));
+        const patch = {};
+        if (f.currentTarget && byId.has(f.currentTarget.target_id)) patch.currentTarget = { ...f.currentTarget, claim_expires_at: byId.get(f.currentTarget.target_id).claim_expires_at, lastHeartbeatAt: new Date(now()).toISOString() };
+        if (f.upNext && byId.has(f.upNext.target_id)) patch.upNext = { ...f.upNext, claim_expires_at: byId.get(f.upNext.target_id).claim_expires_at };
+        return patch;
+      });
     } catch (err) {
       if (err.code === 'CLAIM_LOST' || err.code === 'NOT_FOUND') {
-        await commit(s, { currentTarget: null, notice: { kind: 'warning', text: `Your hold on @${s.currentTarget.username} ran out and it was picked up elsewhere. Get the next target to continue.` } });
+        await mutate((f) => {
+          if (f.currentTarget && f.currentTarget.target_id === target.target_id) {
+            return { currentTarget: null, notice: { kind: 'warning', text: `Your hold on @${target.username} ran out and it was picked up elsewhere. Get the next target to continue.` } };
+          }
+          if (f.upNext && f.upNext.target_id === target.target_id) return { upNext: null };
+          return null;
+        });
       }
       // Network trouble: try again on the next tick. The server accepts the
       // result later as long as nobody else has claimed the target.
@@ -765,6 +936,7 @@ export function createController({
       }
       const fn = type && Object.prototype.hasOwnProperty.call(actions, type) ? actions[type] : null;
       if (!fn) return Promise.resolve({ ok: false, error: { code: 'BAD_REQUEST', message: 'Unknown request.' } });
+      if (LOCAL_ACTIONS.has(type)) return runAction(fn, msg);
       return serialize(() => runAction(fn, msg), TASK_NAMES[type] || type);
     },
 
@@ -789,8 +961,12 @@ export function createController({
     },
 
     /** Resolves when every queued task has finished (used by tests). */
-    whenIdle() {
-      return queue.then(() => queue);
+    async whenIdle() {
+      for (let i = 0; i < 5; i++) {
+        await queue;
+        await stateLock;
+        await new Promise((r) => setTimeout(r, 0));
+      }
     },
   };
 }
