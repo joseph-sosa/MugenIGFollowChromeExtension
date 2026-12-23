@@ -15,6 +15,7 @@
     .box { margin-top: 14px; padding: 10px 12px; border-radius: 8px; background: #f6f5fb; border: 1px solid #e4e1ef; }
     .error { background: #fdecec; border-color: #f5c2c2; color: #7d1111; }
     .ok { background: #e6f5ec; border-color: #b8e0c6; }
+    .dupes { margin-top: 4px; font-weight: 600; }
     ul { margin: 6px 0 0; padding-left: 18px; }
     .actions { margin-top: 16px; display: flex; gap: 8px; }
     .hidden { display: none; }
@@ -91,15 +92,27 @@
     function describe(s, done) {
       var where = s.tab === 'InstagramAccounts' ? 'InstagramAccounts (for ' + s.operatorName + ')' : 'Targets';
       var nodes = [];
-      var headline = done
-        ? 'Added ' + s.written + ' username(s) to ' + where + '.'
-        : s.toAdd + ' new username(s) will be added to ' + where + '.';
+      var dupes = s.duplicatesIgnored || 0;
+      var headline;
+      if (!done && s.toAdd === 0 && dupes) {
+        headline = 'Nothing new to add: every username in this file is already in ' + where + '.';
+      } else {
+        headline = done
+          ? 'Added ' + s.written + ' username(s) to ' + where + '.'
+          : s.toAdd + ' new username(s) will be added to ' + where + '.';
+      }
       nodes.push(el('div', headline));
+      var dupeLine = dupes
+        ? dupes + ' duplicate' + (dupes === 1 ? '' : 's') + (done ? ' ignored.' : ' will be ignored.')
+        : 'No duplicates found.';
+      var dupeNode = el('div', dupeLine);
+      dupeNode.className = 'dupes';
+      nodes.push(dupeNode);
       var details = [];
       details.push(s.dataRows + ' row(s) read' + (s.headerSkipped ? ' (header "' + s.columnName + '" skipped)' : '') + ', column ' + s.column + '.');
-      if (s.alreadyThere) details.push(s.alreadyThere + ' already in the tab — skipped.');
-      if (s.otherOwner) details.push(s.otherOwner + ' registered to a different operator — skipped.');
-      if (s.duplicatesInFile) details.push(s.duplicatesInFile + ' repeated in the file — counted once.');
+      if (s.alreadyThere) details.push(s.alreadyThere + ' duplicate(s) already in the tab — ignored.');
+      if (s.otherOwner) details.push(s.otherOwner + ' duplicate(s) registered to a different operator — ignored.');
+      if (s.duplicatesInFile) details.push(s.duplicatesInFile + ' duplicate(s) repeated in the file — only one copy kept.');
       if (s.invalid) details.push(s.invalid + ' not valid Instagram usernames — skipped.');
       nodes.push(list('Details:', details));
       if (!done && s.sampleAdd.length) nodes.push(list('First few to add:', s.sampleAdd.map(function (u) { return '@' + u; })));

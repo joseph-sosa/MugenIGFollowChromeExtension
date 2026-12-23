@@ -133,6 +133,8 @@ Instead of pasting names one by one, use **Mugen IG Follow → Import usernames 
    - **InstagramAccounts:** pick the operator who owns these accounts. Each row gets an `account_id`, that operator, and `ACTIVE`, so it shows up in that operator's extension right away.
 3. The dialog shows what will happen: how many names are new, already in the tab, repeated in the file, registered to another operator, or not valid usernames — and for Targets, how many each account gets and roughly how many days of work that is at your daily goal. Then press **Import**.
 
+   **Duplicates are always ignored.** A name already in the tab (whatever its status, even already followed) or repeated in the file is never added twice, however it's written (`Foo`, `@foo` or `instagram.com/foo/`). When the import finishes, the dialog says how many duplicates were ignored. If you upload the same file twice by accident, it says every name is already there and adds nothing.
+
 Importing the same file twice adds nothing new. Up to 20,000 rows (5 MB) per file; all new rows are written in one batch.
 
 ### How targets are split across accounts

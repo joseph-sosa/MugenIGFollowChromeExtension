@@ -84,6 +84,7 @@ describe('import into InstagramAccounts', () => {
     const again = plain(h.g.importCsv(SAMPLE, { tab: 'InstagramAccounts', operatorId: alex.operator_id })).data;
     assert.equal(again.written, 0);
     assert.equal(again.alreadyThere, 5);
+    assert.equal(again.duplicatesIgnored, 6);
     assert.equal(h.rows('InstagramAccounts').length, 5);
   });
 
@@ -135,6 +136,46 @@ describe('import into Targets', () => {
     const c = h.client(alex);
     const acc = c('registerAccount', { username: 'mugen.alex' }).data.account;
     assert.equal(c('claimNext', { account_id: acc.account_id }).data.target.username, 'sample_user4');
+  });
+
+  test('uploading the same CSV twice by accident adds nothing and reports every duplicate', () => {
+    const { h } = setup();
+    const first = plain(h.g.importCsv(SAMPLE, { tab: 'Targets' })).data;
+    assert.equal(first.written, 5);
+    assert.equal(first.duplicatesIgnored, 1, 'the one repeat inside the file');
+    const again = plain(h.g.importCsv(SAMPLE, { tab: 'Targets' })).data;
+    assert.equal(again.written, 0);
+    assert.equal(again.alreadyThere, 5);
+    assert.equal(again.duplicatesIgnored, 6, '5 already in the sheet + 1 repeated in the file');
+    assert.equal(h.rows('Targets').length, 5, 'no duplicate rows');
+  });
+
+  test('duplicates count however they are written (case, @, profile link), against the sheet and the file', () => {
+    const { h } = setup();
+    h.addTargets(['old_friend']);
+    const csv = 'login\nOld_Friend\n@new_one\nhttps://www.instagram.com/NEW_ONE/\nnew_one\nanother\n';
+    const p = plain(h.g.previewCsvImport(csv, { tab: 'Targets' })).data;
+    assert.equal(p.toAdd, 2);
+    assert.equal(p.duplicatesIgnored, 3);
+    const res = plain(h.g.importCsv(csv, { tab: 'Targets' })).data;
+    assert.equal(res.written, 2);
+    assert.equal(res.alreadyThere, 1);
+    assert.equal(res.duplicatesInFile, 2);
+    assert.equal(res.duplicatesIgnored, 3);
+    assert.deepEqual(h.rows('Targets').map((r) => r.username).sort(), ['another', 'new_one', 'old_friend']);
+  });
+
+  test('targets already followed count as duplicates and are not re-added', () => {
+    const { h, alex } = setup();
+    h.addTargets(['done_before']);
+    const c = h.client(alex);
+    const acc = c('registerAccount', { username: 'mugen.alex' }).data.account;
+    const t = c('claimNext', { account_id: acc.account_id }).data.target;
+    c('updateStatus', { target_id: t.target_id, account_id: acc.account_id, status: 'FOLLOWED', activity_id: 'a1b2c3d4-0000-4000-8000-000000000001' });
+    const res = plain(h.g.importCsv('done_before\nfresh_one\n', { tab: 'Targets' })).data;
+    assert.equal(res.written, 1);
+    assert.equal(res.duplicatesIgnored, 1);
+    assert.equal(h.rows('Targets').find((r) => r.username === 'done_before').status, 'FOLLOWED', 'left as followed');
   });
 
   test('rejects unknown tabs', () => {

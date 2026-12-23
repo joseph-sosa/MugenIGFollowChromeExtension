@@ -177,6 +177,9 @@ function summarizeImport_(extracted, plan, tab, operator) {
     alreadyThere: plan.existing.length,
     otherOwner: plan.otherOwner.length,
     duplicatesInFile: extracted.duplicatesInFile.length,
+    // Every duplicate that was ignored: repeats inside the file, names already
+    // in the tab, and accounts another operator already registered.
+    duplicatesIgnored: extracted.duplicatesInFile.length + plan.existing.length + plan.otherOwner.length,
     invalid: extracted.invalid.length,
     sampleAdd: plan.add.concat(plan.reactivate.map((r) => r.username)).slice(0, IMPORT_SAMPLE_SIZE),
     sampleInvalid: extracted.invalid.slice(0, IMPORT_SAMPLE_SIZE),
