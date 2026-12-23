@@ -41,14 +41,14 @@ MugenIGFollowChromeExtension/
 ├── apps-script/               Google Apps Script API (bound to the sheet)
 │   ├── .clasp.json.example    Copy to .clasp.json (git-ignored) for npm run deploy
 │   └── src/                   appsscript.json + Config, Validation, Sheets, Auth, Api,
-│                              Code, Setup, Assign, Import + ImportDialog.html
+│                              Code, Setup, Assign, Import + ImportDialog.html, DailyFollows
 ├── config/
 │   └── operator-config.example.json   Template for an operator's settings file
 ├── docs/
 ├── scripts/
 │   ├── deploy.js              `npm run deploy` — test, upload, publish a new Web App version
 │   └── check-syntax.js        `npm run check` — parses every source file
-├── tests/                     Node tests: API, CSV import, splitting, upgrades, extension logic
+├── tests/                     Node tests: API, CSV import, splitting, upgrades, daily counts, extension logic
 ├── package.json
 └── README.md
 ```
@@ -146,6 +146,17 @@ Every **ACTIVE** Instagram account of every **ACTIVE** operator gets its own lis
 - **Get next target** gives an account its own targets first. Targets with no active owner (pasted by hand, or left over from a paused account) can be picked up by any account. An account never takes another active account's targets.
 - **Mugen IG Follow → Split targets evenly across accounts** re-splits on demand and shows the totals per account.
 - The extension shows how many targets are left in the selected account's list.
+
+### See how many people were followed on a day
+
+The **Daily Follows** tab appears by itself after a deploy (or run **Mugen IG Follow → Set up sheets**).
+
+- **Day** (B3): double-click it and pick a day from the calendar. It only accepts days from when tracking started up to today; anything else is rejected.
+- **People followed**: the total for that day, across every operator and account. It updates live as follows come in.
+- **Tracking started**: the first day anything was logged.
+- **By account**: the same day's follows per Instagram account, busiest first.
+
+It counts the same way the extension counts "follows today": follows confirmed in the extension or logged by hand, but not tries that didn't go through, grouped into days by Central time (the script's time zone). The numbers come from the custom functions `FOLLOWS_ON`, `FOLLOWS_BY_ACCOUNT` and `TRACKING_START`, which you can also use in your own cells, for example `=FOLLOWS_ON(N(D2), ActivityLog!A:K)`.
 
 ## 3. Add operators
 

@@ -38,8 +38,12 @@ class FakeRange {
     this.sheet.writes++;
     return this;
   }
-  setNumberFormat() { return this; }
+  setNumberFormat(f) { this.sheet.formats[`${this.row},${this.col}`] = f; return this; }
   setFontWeight() { return this; }
+  setFontSize() { return this; }
+  setFontColor() { return this; }
+  setHorizontalAlignment() { return this; }
+  setDataValidation(rule) { this.sheet.validations[`${this.row},${this.col}`] = rule; return this; }
 }
 
 class FakeSheet {
@@ -48,6 +52,8 @@ class FakeSheet {
     this.data = [];
     this.writes = 0;
     this.hidden = new Set();
+    this.formats = {};
+    this.validations = {};
   }
   getLastRow() {
     for (let i = this.data.length - 1; i >= 0; i--) {
@@ -64,10 +70,15 @@ class FakeSheet {
   }
   getMaxRows() { return Math.max(1000, this.data.length); }
   getRange(row, col, nr = 1, nc = 1) {
+    if (typeof row === 'string') { // A1 notation, single cell
+      const m = row.match(/^([A-Z])(\d+)$/);
+      return new FakeRange(this, Number(m[2]), m[1].charCodeAt(0) - 64, 1, 1);
+    }
     if (row < 1 || col < 1 || nr < 1 || nc < 1) throw new Error('bad range');
     return new FakeRange(this, row, col, nr, nc);
   }
   setFrozenRows() {}
+  setColumnWidth() {}
   hideColumns(col) { this.hidden.add(col); }
   showColumns(col) { this.hidden.delete(col); }
   /** Header names of hidden columns (for tests). */
@@ -77,6 +88,7 @@ class FakeSheet {
 class FakeSpreadsheet {
   constructor() { this.sheets = new Map(); }
   getSheetByName(n) { return this.sheets.get(n) || null; }
+  getSpreadsheetTimeZone() { return 'America/Chicago'; }
   insertSheet(n) { const s = new FakeSheet(n); this.sheets.set(n, s); return s; }
 }
 
@@ -91,6 +103,16 @@ export function createHarness({ start = '2026-12-16T15:00:00.000Z' } = {}) {
     SpreadsheetApp: {
       getActiveSpreadsheet: () => spreadsheet,
       openById: () => spreadsheet,
+      newDataValidation: () => {
+        const rule = {};
+        const b = {
+          requireFormulaSatisfied(f) { rule.formula = f; return b; },
+          setAllowInvalid(v) { rule.allowInvalid = v; return b; },
+          setHelpText(t) { rule.help = t; return b; },
+          build() { return rule; },
+        };
+        return b;
+      },
     },
     PropertiesService: {
       getScriptProperties: () => ({

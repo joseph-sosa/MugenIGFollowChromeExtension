@@ -72,8 +72,13 @@ function sanitizeText_(value, maxLen) {
 }
 
 /** Parses an ISO timestamp (or Date) to epoch ms. NaN when invalid. */
+/** True for a Date from any source (a sheet cell, another script context). */
+function isDate_(value) {
+  return Object.prototype.toString.call(value) === '[object Date]';
+}
+
 function parseTime_(value) {
-  if (value instanceof Date) return value.getTime();
+  if (isDate_(value)) return value.getTime();
   if (typeof value !== 'string' || !value) return NaN;
   return Date.parse(value);
 }

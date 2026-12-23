@@ -36,6 +36,7 @@ function onOpen() {
  *   3. puts columns in the standard order (your own extra columns go last)
  *   4. hides the *_id link columns and fills every readable name column
  *   5. splits pending targets across active accounts
+ *   6. adds the "Daily Follows" tab if it's missing
  */
 function setupSheets_() {
   const ss = getSpreadsheet_();
@@ -73,6 +74,7 @@ function setupSheets_() {
     if (names) report.push(`Filled in ${names} name cell(s).`);
     const split = rebalanceTargetsUnlocked_();
     if (split.moved) report.push(`Assigned ${split.moved} pending target(s) across ${split.accounts} active account(s).`);
+    if (setupDailyFollowsTab_(ss)) report.push(`Created the "${DAILY_TAB}" tab: pick a day to see how many people were followed.`);
     PropertiesService.getScriptProperties().setProperty('SCHEMA_VERSION', String(SCHEMA_VERSION));
     return report.length ? report : ['All tabs and columns were already in place.'];
   });
