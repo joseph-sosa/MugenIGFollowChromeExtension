@@ -16,8 +16,9 @@ const API_VERSION = '1';
  *   2 — readable name columns, hidden *_id columns, target assignment
  *   3 — finished targets show the account that did them (backfilled from ActivityLog)
  *   4 — "Daily Follows" tab: pick a day, see how many people were followed
+ *   5 — rewrite the Daily Follows formulas (fixes #NAME?) and a sturdier day rule
  */
-const SCHEMA_VERSION = 4;
+const SCHEMA_VERSION = 5;
 
 const SHEETS = {
   OPERATORS: 'Operators',

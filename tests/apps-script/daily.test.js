@@ -40,15 +40,32 @@ describe('Daily Follows tab', () => {
     assert.equal(s.data[9][0], '=FOLLOWS_BY_ACCOUNT(N(B3), ActivityLog!A:K)');
     const rule = s.validations['3,2'];
     assert.match(rule.formula, /B3<=TODAY\(\)/);
-    assert.match(rule.formula, /B3>=B6/);
+    assert.match(rule.formula, /IFERROR\(B3>=B6, TRUE\)/, 'still valid while Tracking started is loading');
     assert.equal(rule.allowInvalid, false, 'a future or too-early day is rejected');
   });
 
-  test('running set up again leaves the tab (and the chosen day) alone', () => {
+  test('running set up again keeps the chosen day and rewrites the formulas (fixes #NAME?)', () => {
     const h = setup();
-    h.sheet('Daily Follows').data[2][1] = serial('2026-12-20');
+    const s = h.sheet('Daily Follows');
+    s.data[2][1] = serial('2026-12-20');
+    s.data[3][1] = '#NAME?'; // what Sheets showed
+    s.data[11] = ['my own note'];
+    delete s.validations['3,2'];
     h.g.setupSheets_();
-    assert.equal(h.sheet('Daily Follows').data[2][1], serial('2026-12-20'));
+    assert.equal(s.data[2][1], serial('2026-12-20'), 'day kept');
+    assert.equal(s.data[3][1], '=FOLLOWS_ON(N(B3), ActivityLog!A:K)', 'formula written again');
+    assert.equal(s.data[11][0], 'my own note', 'other cells untouched');
+    assert.ok(s.validations['3,2'], 'day rule applied again');
+  });
+
+  test('a sheet already upgraded to the first Daily Follows version gets its formulas rewritten automatically', () => {
+    const h = setup();
+    h.sheet('Daily Follows').data[5][1] = '#NAME?';
+    h.props.set('SCHEMA_VERSION', '4');
+    h.props.delete('SCHEMA_UPGRADE_TRIED_AT');
+    assert.equal(h.g.ensureSchema_(), true);
+    assert.equal(h.sheet('Daily Follows').data[5][1], '=TRACKING_START(ActivityLog!A:K)');
+    assert.equal(h.props.get('SCHEMA_VERSION'), '5');
   });
 
   test('counts confirmed follows on the chosen Central-time day, like the extension', () => {

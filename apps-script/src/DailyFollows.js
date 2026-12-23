@@ -162,27 +162,58 @@ function prettyYmd_(ymd) {
 
 // ------------------------------------------------------------- tab setup
 
+/** The tab's formulas, by cell. Rewritten on every setup so they always resolve. */
+function dailyFormulas_() {
+  return {
+    B4: `=FOLLOWS_ON(N(${DAILY_DAY_CELL}), ${DAILY_LOG_RANGE})`,
+    B6: `=TRACKING_START(${DAILY_LOG_RANGE})`,
+    A10: `=FOLLOWS_BY_ACCOUNT(N(${DAILY_DAY_CELL}), ${DAILY_LOG_RANGE})`,
+  };
+}
+
 /**
- * Creates the "Daily Follows" tab if it's missing. Never touches an existing
- * one, so the day someone picked (or any notes they added) stay put.
- * Returns true if it was created.
+ * Only days from when tracking started up to today. IFERROR keeps the day
+ * valid while "Tracking started" is still loading (or shows an error).
+ */
+function dailyDayRule_() {
+  const d = DAILY_DAY_CELL;
+  return SpreadsheetApp.newDataValidation()
+    .requireFormulaSatisfied(`=AND(ISNUMBER(${d}), ${d}<=TODAY(), IFERROR(${d}>=${DAILY_START_CELL}, TRUE))`)
+    .setAllowInvalid(false)
+    .setHelpText('Pick a day from when tracking started up to today. Double-click for a calendar.')
+    .build();
+}
+
+/**
+ * Creates the "Daily Follows" tab if it's missing. If it's there, rewrites
+ * just its formulas and the day rule (Sheets shows #NAME? for formulas that
+ * were written before it had loaded the script's functions; writing them
+ * again fixes that). The chosen day and anything else on the tab stay put.
+ * Returns 'created', 'refreshed' or ''.
  */
 function setupDailyFollowsTab_(ss) {
-  if (ss.getSheetByName(DAILY_TAB)) return false;
+  const existing = ss.getSheetByName(DAILY_TAB);
+  if (existing) {
+    const f = dailyFormulas_();
+    Object.keys(f).forEach((cell) => existing.getRange(cell).setValues([[f[cell]]]));
+    existing.getRange(DAILY_DAY_CELL).setDataValidation(dailyDayRule_());
+    return 'refreshed';
+  }
   const sheet = ss.insertSheet(DAILY_TAB);
   const todayYmd = Utilities.formatDate(now_(), scriptTimeZone_(), 'yyyy-MM-dd');
+  const f = dailyFormulas_();
   sheet.getRange(1, 1, 9, 2).setValues([
     ['Follows per day', ''],
     ['', ''],
     ['Day', ymdToSerial_(todayYmd)],
-    ['People followed', `=FOLLOWS_ON(N(${DAILY_DAY_CELL}), ${DAILY_LOG_RANGE})`],
+    ['People followed', f.B4],
     ['', ''],
-    ['Tracking started', `=TRACKING_START(${DAILY_LOG_RANGE})`],
+    ['Tracking started', f.B6],
     ['', ''],
     ['Double-click the day to pick another one from the calendar. Counts follows confirmed in the extension (tries that didn\u2019t go through aren\u2019t counted), by Central time like the extension.', ''],
     ['By account', ''],
   ]);
-  sheet.getRange(10, 1).setValues([[`=FOLLOWS_BY_ACCOUNT(N(${DAILY_DAY_CELL}), ${DAILY_LOG_RANGE})`]]);
+  sheet.getRange(10, 1).setValues([[f.A10]]);
 
   sheet.getRange(1, 1).setFontWeight('bold').setFontSize(14);
   sheet.getRange(3, 1, 4, 1).setFontWeight('bold');
@@ -193,14 +224,7 @@ function setupDailyFollowsTab_(ss) {
   sheet.getRange('A8').setFontSize(9).setFontColor('#666666');
   sheet.setColumnWidth(1, 220);
   sheet.setColumnWidth(2, 200);
-
-  // Only days from when tracking started up to today. A cell holding a date
-  // opens Sheets' calendar on double-click.
-  const rule = SpreadsheetApp.newDataValidation()
-    .requireFormulaSatisfied(`=AND(ISNUMBER(${DAILY_DAY_CELL}), ${DAILY_DAY_CELL}<=TODAY(), OR(NOT(ISNUMBER(${DAILY_START_CELL})), ${DAILY_DAY_CELL}>=${DAILY_START_CELL}))`)
-    .setAllowInvalid(false)
-    .setHelpText('Pick a day from when tracking started up to today. Double-click for a calendar.')
-    .build();
-  sheet.getRange(DAILY_DAY_CELL).setDataValidation(rule);
-  return true;
+  // A cell holding a date opens Sheets' calendar on double-click.
+  sheet.getRange(DAILY_DAY_CELL).setDataValidation(dailyDayRule_());
+  return 'created';
 }
