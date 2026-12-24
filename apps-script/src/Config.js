@@ -18,8 +18,9 @@ const API_VERSION = '1';
  *   4 — "Daily Follows" tab: pick a day, see how many people were followed
  *   5 — rewrite the Daily Follows formulas (fixes #NAME?) and a sturdier day rule
  *   6 — Daily Follows holds plain numbers refreshed every 10 minutes, not formulas
+ *   7 — Daily Follows: operator dropdown and time spent following
  */
-const SCHEMA_VERSION = 6;
+const SCHEMA_VERSION = 7;
 
 const SHEETS = {
   OPERATORS: 'Operators',

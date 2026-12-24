@@ -1,30 +1,42 @@
 /**
- * DailyFollows.js — the "Daily Follows" tab: pick a day, see how many people
- * were followed that day.
+ * DailyFollows.js — the "Daily Follows" tab: pick a day (and optionally one
+ * operator), see how many people were followed and how long it took.
  *
  * The script writes plain numbers into the tab (no formulas), so nothing
  * recalculates or shows "Loading…" while people are following. They refresh:
  *   - every 10 minutes (time trigger, installed by Set up sheets)
- *   - right away when someone changes the day (onEdit)
- * They count exactly like the extension's "follows today":
+ *   - right away when someone changes the day or the operator (onEdit)
+ * Follows count exactly like the extension's "follows today":
  *   - ActivityLog rows with activity_type FOLLOW that aren't ATTEMPTED
  *   - grouped into days by the script's time zone (appsscript.json, Central)
+ * Time following is worked out from the ActivityLog click times, so it needs
+ * no timer in the extension and covers past days too (see followingTime_).
  * created_at may be text (ISO) or a real date; both are handled.
  */
 
 const DAILY_TAB = 'Daily Follows';
 const DAILY_DAY_CELL = 'B3';
-const DAILY_START_CELL = 'B6';
-const DAILY_TABLE_ROW = 10;
+const DAILY_OPERATOR_CELL = 'B4';
+const DAILY_START_CELL = 'B8';
+const DAILY_TABLE_ROW = 12;
+const DAILY_ALL = 'All operators';
+/** A longer pause than this between two clicks ends a stretch of following. */
+const FOLLOWING_IDLE_MS = 5 * 60 * 1000;
 const DAILY_REFRESH_MINUTES = 10;
 const DAILY_TRIGGER_HANDLER = 'scheduledRefreshDailyFollows';
-const DAILY_NOTE = 'Double-click the day to pick another one from the calendar. Updates every 10 minutes, and right away when you change the day. Counts follows confirmed in the extension (tries that didn\u2019t go through aren\u2019t counted), by Central time like the extension.';
+const DAILY_NOTES = [
+  'Double-click the day for a calendar, or pick one person under Operator. Updates every 10 minutes, and right away when you change either. Days are Central time.',
+  'Time following starts at a follow and stops at the last click before a break of more than 5 minutes. All operators adds everyone\u2019s time together.',
+];
 const MONTHS_ = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
 // ---------------------------------------------------------------- counting
 
-/** Counts the follows on one day. Returns { total, perAccount, message }. */
-function dailyFollows_(day, log) {
+/**
+ * Counts one day, for everyone or one operator (by name).
+ * Returns { total, ms, perAccount, perOperator, message }.
+ */
+function dailyFollows_(day, log, operator) {
   const rows = readLog_(log);
   const ymd = dayToYmd_(day);
   if (!ymd) return { message: 'Pick a day.' };
@@ -39,21 +51,61 @@ function dailyFollows_(day, log) {
   // the (slower) time-zone formatting runs on just those.
   const parts = ymd.split('-').map(Number);
   const mid = Date.UTC(parts[0], parts[1] - 1, parts[2], 12);
-  const lo = mid - 2 * 86400000;
-  const hi = mid + 2 * 86400000;
-  const per = {};
+  const only = operator && operator !== DAILY_ALL ? operator : '';
+  const near = rows.filter((r) => Math.abs(r.t - mid) <= 2 * 86400000 && (!only || r.operator === only));
+  near.forEach((r) => { r.onDay = Utilities.formatDate(new Date(r.t), tz, 'yyyy-MM-dd') === ymd; });
+
+  const accounts = {};
+  const byOperator = {};
   let total = 0;
-  rows.forEach((r) => {
-    if (!r.follow || r.t < lo || r.t > hi) return;
-    if (Utilities.formatDate(new Date(r.t), tz, 'yyyy-MM-dd') !== ymd) return;
+  near.forEach((r) => {
+    (byOperator[r.operator] = byOperator[r.operator] || []).push(r);
+    if (!r.follow || !r.onDay) return;
     total++;
     const key = r.account + '\u0000' + r.operator;
-    if (!per[key]) per[key] = { account: r.account, operator: r.operator, follows: 0 };
-    per[key].follows++;
+    if (!accounts[key]) accounts[key] = { account: r.account, operator: r.operator, follows: 0 };
+    accounts[key].follows++;
   });
-  const perAccount = Object.keys(per).map((k) => per[k])
+  const perAccount = Object.keys(accounts).map((k) => accounts[k])
     .sort((a, b) => b.follows - a.follows || String(a.account).localeCompare(String(b.account)));
-  return { total, perAccount, message: '' };
+  const perOperator = Object.keys(byOperator)
+    .map((name) => ({
+      operator: name,
+      follows: byOperator[name].filter((r) => r.follow && r.onDay).length,
+      ms: followingTime_(byOperator[name]),
+    }))
+    .filter((o) => o.follows || o.ms)
+    .sort((a, b) => b.follows - a.follows || a.operator.localeCompare(b.operator));
+  return { total, ms: perOperator.reduce((n, o) => n + o.ms, 0), perAccount, perOperator, message: '' };
+}
+
+/**
+ * How long one operator was actively following on the chosen day, in ms.
+ * The clock starts at a follow and keeps running while the next click (a
+ * follow, skip or problem, on any of their accounts) comes within 5 minutes.
+ * After a longer break it stops at the last click, so the break itself is
+ * never counted, and starts again at the next follow. Past midnight, each
+ * gap belongs to the day it began on.
+ */
+function followingTime_(rows) {
+  let last = null; // last click of the stretch being timed
+  let ms = 0;
+  rows.slice().sort((a, b) => a.t - b.t).forEach((r) => {
+    if (last && r.t - last.t <= FOLLOWING_IDLE_MS) {
+      if (last.onDay) ms += r.t - last.t;
+      last = r;
+    } else {
+      last = r.follow ? r : null;
+    }
+  });
+  return ms;
+}
+
+/** 7500000 -> "2h 5m". */
+function formatDuration_(ms) {
+  const minutes = Math.round(ms / 60000);
+  if (minutes < 1) return 'under 1 min';
+  return minutes < 60 ? `${minutes} min` : `${Math.floor(minutes / 60)}h ${minutes % 60}m`;
 }
 
 /**
@@ -81,7 +133,7 @@ function readLog_(log) {
       t,
       follow: cType !== -1 && String(row[cType]).trim() === 'FOLLOW' && String(row[cStatus]).trim() !== 'ATTEMPTED',
       account: account.charAt(0) === '@' || account.charAt(0) === '(' ? account : '@' + account,
-      operator: cOperator !== -1 ? String(row[cOperator]).trim() : '',
+      operator: (cOperator !== -1 && String(row[cOperator]).trim()) || '(no operator)',
     });
   }
   return out;
@@ -126,46 +178,90 @@ function prettyYmd_(ymd) {
 
 // ------------------------------------------------------------- tab setup
 
-/** Recounts the chosen day and writes the numbers into the tab. */
+/** Recounts the chosen day and operator and writes the numbers into the tab. */
 function refreshDailyFollows_(ss) {
   const sheet = ss.getSheetByName(DAILY_TAB);
   const logSheet = ss.getSheetByName(SHEETS.ACTIVITY);
-  if (!sheet || !logSheet) return false;
+  if (!sheet || !logSheet || hasOldDailyLayout_(sheet)) return false;
   const log = logSheet.getRange(1, 1, Math.max(logSheet.getLastRow(), 1), Math.max(logSheet.getLastColumn(), 1)).getValues();
-  const r = dailyFollows_(sheet.getRange(DAILY_DAY_CELL).getValues()[0][0], log);
-  const start = trackingStartDay_(readLog_(log));
-  sheet.getRange('B4').setValues([[r.message || r.total]]);
-  sheet.getRange('B5').setValues([[Utilities.formatDate(now_(), scriptTimeZone_(), 'MMM d, h:mm a') + ' Central']]);
-  sheet.getRange(DAILY_START_CELL).setValues([[start ? ymdToSerial_(start) : 'Nothing logged yet.']]);
 
-  let table = [['', '', '']];
+  // Keep the dropdown in step with the Operators tab (disabled ones too, so
+  // their past days can still be looked up).
+  const names = dailyOperatorNames_(ss);
+  sheet.getRange(DAILY_OPERATOR_CELL).setDataValidation(SpreadsheetApp.newDataValidation()
+    .requireValueInList([DAILY_ALL].concat(names), true)
+    .setAllowInvalid(false)
+    .setHelpText('Pick an operator from the list, or All operators.')
+    .build());
+  let operator = String(sheet.getRange(DAILY_OPERATOR_CELL).getValues()[0][0]).trim();
+  if (!operator) {
+    operator = DAILY_ALL;
+    sheet.getRange(DAILY_OPERATOR_CELL).setValues([[DAILY_ALL]]);
+  }
+  const r = operator === DAILY_ALL || names.indexOf(operator) !== -1
+    ? dailyFollows_(sheet.getRange(DAILY_DAY_CELL).getValues()[0][0], log, operator)
+    : { message: 'Pick an operator from the list.' };
+
+  const start = trackingStartDay_(readLog_(log));
+  sheet.getRange(5, 2, 4, 1).setValues([
+    [r.message || r.total],
+    [r.message ? '' : (r.total || r.ms ? formatDuration_(r.ms) : 'None')],
+    [Utilities.formatDate(now_(), scriptTimeZone_(), 'MMM d, h:mm a') + ' Central'],
+    [start ? ymdToSerial_(start) : 'Nothing logged yet.'],
+  ]);
+
+  let left = [];
+  let right = [];
   if (!r.message) {
-    table = r.total
+    left = r.perAccount.length
       ? [['Account', 'Operator', 'Follows']].concat(r.perAccount.map((a) => [a.account, a.operator, a.follows]))
       : [['No follows on this day.', '', '']];
+    if (r.perOperator.length) {
+      right = [['Operator', 'Follows', 'Time following']]
+        .concat(r.perOperator.map((o) => [o.operator, o.follows, formatDuration_(o.ms)]));
+    }
   }
   // Blank out rows left over from a longer list, and nothing below them.
   const props = PropertiesService.getScriptProperties();
   const before = parseInt(props.getProperty('DAILY_TABLE_ROWS'), 10) || 0;
-  const used = table.length;
-  while (table.length < before) table.push(['', '', '']);
-  sheet.getRange(DAILY_TABLE_ROW, 1, table.length, 3).setValues(table);
+  const used = Math.max(left.length, right.length, 1);
+  const height = Math.max(used, before);
+  [[left, 1], [right, 5]].forEach(([table, col]) => {
+    while (table.length < height) table.push(['', '', '']);
+    sheet.getRange(DAILY_TABLE_ROW, col, height, 3).setValues(table);
+  });
   if (used !== before) props.setProperty('DAILY_TABLE_ROWS', String(used));
   return true;
+}
+
+/** Operator names from the Operators tab, A to Z. */
+function dailyOperatorNames_(ss) {
+  const sheet = ss.getSheetByName(SHEETS.OPERATORS);
+  if (!sheet || sheet.getLastRow() < 2) return [];
+  const values = sheet.getRange(1, 1, sheet.getLastRow(), sheet.getLastColumn()).getValues();
+  const col = values[0].map((h) => String(h).trim()).indexOf('operator_name');
+  if (col === -1) return [];
+  return values.slice(1).map((v) => String(v[col]).trim()).filter(Boolean).sort((a, b) => a.localeCompare(b));
+}
+
+/** The tab as it was before the Operator and Time following rows. */
+function hasOldDailyLayout_(sheet) {
+  return String(sheet.getRange('A4').getValues()[0][0]).trim() === 'People followed';
 }
 
 /** Time-driven trigger entry point (every 10 minutes). */
 function scheduledRefreshDailyFollows() {
   try {
+    ensureSchema_(); // a deploy may have changed the tab's layout
     refreshDailyFollows_(getSpreadsheet_());
   } catch (err) {
     console.error('Daily Follows refresh failed: ' + (err && err.message));
   }
 }
 
-/** Runs on every hand edit in the sheet; only acts when the day changes. */
+/** Runs on every hand edit in the sheet; only acts when the day or operator changes. */
 function onEdit(e) {
-  if (!e || !e.range || e.range.getA1Notation() !== DAILY_DAY_CELL) return;
+  if (!e || !e.range || [DAILY_DAY_CELL, DAILY_OPERATOR_CELL].indexOf(e.range.getA1Notation()) === -1) return;
   if (e.range.getSheet().getName() !== DAILY_TAB) return;
   refreshDailyFollows_(e.source);
 }
@@ -200,33 +296,43 @@ function dailyDayRule_() {
 }
 
 /**
- * Creates the "Daily Follows" tab if it's missing, then refreshes its numbers.
- * The chosen day and anything else people added stay put.
- * Returns 'created' or 'refreshed'.
+ * Creates the "Daily Follows" tab if it's missing, moves an older one to the
+ * current layout, then refreshes its numbers. The chosen day and operator and
+ * anything else people added stay put. Returns 'created' or 'refreshed'.
  */
 function setupDailyFollowsTab_(ss) {
   let sheet = ss.getSheetByName(DAILY_TAB);
   const created = !sheet;
   if (created) {
     sheet = ss.insertSheet(DAILY_TAB);
-    const todayYmd = Utilities.formatDate(now_(), scriptTimeZone_(), 'yyyy-MM-dd');
-    sheet.getRange(1, 1, 9, 1).setValues([
-      ['Follows per day'], [''], ['Day'], ['People followed'], [''], ['Tracking started'], [''], [''], ['By account'],
-    ]);
-    sheet.getRange(DAILY_DAY_CELL).setValues([[ymdToSerial_(todayYmd)]]);
-    sheet.getRange(1, 1).setFontWeight('bold').setFontSize(14);
-    sheet.getRange(3, 1, 4, 1).setFontWeight('bold');
-    sheet.getRange(9, 1).setFontWeight('bold');
-    sheet.getRange(DAILY_DAY_CELL).setNumberFormat('ddd, mmm d, yyyy').setFontSize(12);
-    sheet.getRange('B4').setFontWeight('bold').setFontSize(18).setHorizontalAlignment('left');
-    sheet.getRange('A8').setFontSize(9).setFontColor('#666666');
+    sheet.getRange(DAILY_DAY_CELL).setValues([[ymdToSerial_(Utilities.formatDate(now_(), scriptTimeZone_(), 'yyyy-MM-dd'))]]);
+  } else if (hasOldDailyLayout_(sheet)) {
+    sheet.insertRowsAfter(3, 1); // Operator
+    sheet.insertRowsAfter(5, 1); // Time following
+  }
+  sheet.getRange(3, 1, 9, 1).setValues([
+    ['Day'], ['Operator'], ['People followed'], ['Time following'], ['Last updated'], ['Tracking started'], [DAILY_NOTES[0]], [DAILY_NOTES[1]], ['By account'],
+  ]);
+  sheet.getRange('E11').setValues([['By operator']]);
+  if (created) sheet.getRange('A1').setValues([['Follows per day']]);
+
+  sheet.getRange('A1').setFontWeight('bold').setFontSize(14);
+  sheet.getRange(3, 1, 6, 1).setFontWeight('bold').setFontSize(10);
+  sheet.getRange(9, 1, 2, 1).setFontWeight('normal').setFontSize(9).setFontColor('#666666');
+  sheet.getRange('A11').setFontWeight('bold');
+  sheet.getRange('E11').setFontWeight('bold');
+  sheet.getRange(DAILY_DAY_CELL).setNumberFormat('ddd, mmm d, yyyy').setFontSize(12).setHorizontalAlignment('left');
+  sheet.getRange(DAILY_OPERATOR_CELL).setNumberFormat('@').setFontSize(12).setHorizontalAlignment('left');
+  sheet.getRange('B5').setNumberFormat('0').setFontWeight('bold').setFontSize(18).setHorizontalAlignment('left');
+  sheet.getRange('B6').setNumberFormat('@').setFontWeight('bold').setFontSize(18).setHorizontalAlignment('left');
+  sheet.getRange('B7').setNumberFormat('@').setHorizontalAlignment('left');
+  sheet.getRange(DAILY_START_CELL).setNumberFormat('mmm d, yyyy').setHorizontalAlignment('left');
+  if (created) {
     sheet.setColumnWidth(1, 220);
     sheet.setColumnWidth(2, 200);
   }
-  sheet.getRange('A5').setValues([['Last updated']]).setFontWeight('bold');
-  sheet.getRange('B5').setNumberFormat('@').setHorizontalAlignment('left');
-  sheet.getRange('A8').setValues([[DAILY_NOTE]]);
-  sheet.getRange(DAILY_START_CELL).setNumberFormat('mmm d, yyyy').setHorizontalAlignment('left');
+  sheet.setColumnWidth(5, 160);
+  sheet.setColumnWidth(7, 120);
   // A cell holding a date opens Sheets' calendar on double-click.
   sheet.getRange(DAILY_DAY_CELL).setDataValidation(dailyDayRule_());
   refreshDailyFollows_(ss);

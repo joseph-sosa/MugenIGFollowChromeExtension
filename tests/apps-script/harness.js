@@ -80,6 +80,15 @@ class FakeSheet {
     return new FakeRange(this, row, col, nr, nc);
   }
   getName() { return this.name; }
+  insertRowsAfter(row, n) {
+    this.data.splice(row, 0, ...Array.from({ length: n }, () => []));
+    const shift = (o) => Object.fromEntries(Object.entries(o).map(([k, v]) => {
+      const [r, c] = k.split(',').map(Number);
+      return [`${r > row ? r + n : r},${c}`, v];
+    }));
+    this.formats = shift(this.formats);
+    this.validations = shift(this.validations);
+  }
   setFrozenRows() {}
   setColumnWidth() {}
   hideColumns(col) { this.hidden.add(col); }
@@ -111,6 +120,7 @@ export function createHarness({ start = '2026-12-16T15:00:00.000Z' } = {}) {
         const rule = {};
         const b = {
           requireFormulaSatisfied(f) { rule.formula = f; return b; },
+          requireValueInList(list, show) { rule.list = [...list]; rule.showDropdown = show; return b; },
           setAllowInvalid(v) { rule.allowInvalid = v; return b; },
           setHelpText(t) { rule.help = t; return b; },
           build() { return rule; },

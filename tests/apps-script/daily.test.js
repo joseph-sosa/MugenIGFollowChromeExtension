@@ -42,7 +42,7 @@ describe('Daily Follows tab', () => {
     assert.equal(hasFormula(s), false, 'no formulas, so nothing reloads on every follow');
     const rule = s.validations['3,2'];
     assert.match(rule.formula, /B3<=TODAY\(\)/);
-    assert.match(rule.formula, /B3>=B6/);
+    assert.match(rule.formula, /B3>=B8/);
     assert.equal(rule.allowInvalid, false);
     h.g.setupSheets_();
     assert.deepEqual(h.triggers.list, [{ handler: 'scheduledRefreshDailyFollows', minutes: 10 }], 'never a second timer');
@@ -53,12 +53,12 @@ describe('Daily Follows tab', () => {
     const s = h.sheet('Daily Follows');
     log(h, [follow('2026-12-23T18:00:00.000Z')]);
     const writes = s.writes;
-    assert.equal(s.data[3][1], 'Nothing logged yet.');
+    assert.equal(s.data[4][1], 'Nothing logged yet.');
     assert.equal(s.writes, writes);
     h.g.scheduledRefreshDailyFollows();
-    assert.equal(s.data[3][1], 1);
-    assert.equal(s.data[5][1], serial('2026-12-23'));
-    assert.deepEqual(s.data[10].slice(0, 3), ['@mugenvip1', 'Alex', 1]);
+    assert.equal(s.data[4][1], 1);
+    assert.equal(s.data[7][1], serial('2026-12-23'));
+    assert.deepEqual(s.data[12].slice(0, 3), ['@mugenvip1', 'Alex', 1]);
   });
 
   test('changing the day refreshes at once and clears leftover rows; other edits do nothing', () => {
@@ -66,40 +66,120 @@ describe('Daily Follows tab', () => {
     const s = h.sheet('Daily Follows');
     log(h, [follow('2026-12-22T18:00:00.000Z'), follow('2026-12-23T18:00:00.000Z'), follow('2026-12-23T18:01:00.000Z', 'mugenvip2', 'Bri')]);
     h.g.scheduledRefreshDailyFollows();
-    assert.equal(s.data[11][0], '@mugenvip2');
-    s.data[13] = ['my own note'];
+    assert.equal(s.data[13][0], '@mugenvip2');
+    s.data[15] = ['my own note'];
     s.data[2][1] = serial('2026-12-22');
     const writes = s.writes;
     h.g.onEdit({ source: h.spreadsheet, range: s.getRange('A1') });
     h.g.onEdit({ source: h.spreadsheet, range: h.sheet('Targets').getRange('B3') });
     assert.equal(s.writes, writes);
     h.g.onEdit({ source: h.spreadsheet, range: s.getRange('B3') });
-    assert.equal(s.data[3][1], 1);
-    assert.deepEqual(s.data[10].slice(0, 3), ['@mugenvip1', 'Alex', 1]);
-    assert.equal(s.data[11][0], '', 'leftover row cleared');
-    assert.equal(s.data[13][0], 'my own note');
+    assert.equal(s.data[4][1], 1);
+    assert.deepEqual(s.data[12].slice(0, 3), ['@mugenvip1', 'Alex', 1]);
+    assert.equal(s.data[13][0], '', 'leftover row cleared');
+    assert.equal(s.data[15][0], 'my own note');
   });
 
-  test('the formula version upgrades to numbers, keeps the day, and survives a refused timer', () => {
+  for (const [label, count, start] of [
+    ['formula', '=FOLLOWS_ON(N(B3), ActivityLog!A:K)', '=TRACKING_START(ActivityLog!A:K)'],
+    ['plain-number', 7, 46000],
+  ]) {
+    test(`the ${label} version moves to the new layout, keeping the day and notes, even if the timer is refused`, () => {
+      const h = setup();
+      h.g.addOperator_('Alex');
+      const s = h.sheet('Daily Follows');
+      log(h, [follow('2026-12-20T18:00:00.000Z')]);
+      s.data = [
+        ['Follows per day'], [], ['Day', serial('2026-12-20')], ['People followed', count], ['Last updated', 'x'],
+        ['Tracking started', start], [], ['old note'], ['By account'], ['Account', 'Operator', 'Follows'], ['@old', 'Old', 7], [], ['my own note'],
+      ];
+      h.props.set('DAILY_TABLE_ROWS', '2');
+      h.triggers.list.length = 0;
+      h.triggers.denied = true;
+      assert.equal(h.g.refreshDailyFollows_(h.spreadsheet), false, 'never writes into the old layout');
+      h.props.set('SCHEMA_VERSION', '6');
+      h.props.delete('SCHEMA_UPGRADE_TRIED_AT');
+      assert.equal(h.g.ensureSchema_(), true);
+      assert.equal(hasFormula(s), false);
+      assert.deepEqual(s.data.slice(2, 8).map((r) => r[0]), ['Day', 'Operator', 'People followed', 'Time following', 'Last updated', 'Tracking started']);
+      assert.equal(s.data[2][1], serial('2026-12-20'));
+      assert.equal(s.data[3][1], 'All operators');
+      assert.equal(s.data[4][1], 1);
+      assert.equal(s.data[5][1], 'under 1 min');
+      assert.deepEqual(s.data[12].slice(0, 3), ['@mugenvip1', 'Alex', 1]);
+      assert.equal(s.data[14][0], 'my own note');
+      h.g.setupSheets_();
+      assert.equal(s.data[14][0], 'my own note', 'running it again moves nothing');
+      h.triggers.denied = false;
+      assert.equal(h.g.ensureDailyTrigger_(), true);
+      assert.equal(h.triggers.list.length, 1);
+    });
+  }
+
+  const at = (hms, day = '2026-12-23') => `${day}T${hms}.000Z`;
+  const time = (h, name, day = '2026-12-23') => h.g.dailyFollows_(serial(day), logValues(h), name).ms / 60000;
+
+  test('time: gaps up to 5 minutes count, longer breaks do not, and a new follow restarts the clock', () => {
     const h = setup();
+    log(h, [
+      follow(at('15:00:00')), follow(at('15:04:00')), follow(at('15:09:00')), // 9 min (a gap of exactly 5 counts)
+      follow(at('15:14:01')), // 5:01 later: new stretch
+      follow(at('15:16:01')), // 2 min
+      follow(at('18:00:00')), // on its own: 0
+    ]);
+    assert.equal(time(h, 'Alex'), 11);
+  });
+
+  test('time: skips keep the clock running but never start it; two accounts at once are not double counted', () => {
+    const h = setup();
+    const skip = (t) => ['mugenvip1', 'Alex', 'SKIP', 'COMPLETED', t];
+    log(h, [
+      skip(at('14:00:00')), skip(at('14:03:00')), // no follow yet: 0
+      follow(at('15:04:00'), 'mugenvip2'), follow(at('15:00:00')), skip(at('15:08:00')), follow(at('15:12:00')), // out of order in the log
+    ]);
+    assert.equal(time(h, 'Alex'), 12);
+  });
+
+  test('time: a stretch across Central midnight is shared between the two days', () => {
+    const h = setup();
+    log(h, [follow(at('05:55:00')), follow(at('05:58:00')), follow(at('06:01:00')), follow(at('06:05:00'))]);
+    assert.equal(time(h, 'Alex', '2026-12-22'), 6);
+    assert.equal(time(h, 'Alex', '2026-12-23'), 4);
+  });
+
+  test('the operator dropdown narrows everything to one person; All operators adds the time up', () => {
+    const h = setup();
+    ['Bri', 'Alex', 'Cy'].forEach((n) => h.g.addOperator_(n));
+    log(h, [
+      follow(at('15:00:00')), follow(at('15:04:00')),
+      follow(at('15:00:00'), 'mugenvip2', 'Bri'), follow(at('15:05:00'), 'mugenvip2', 'Bri'), follow(at('15:10:00'), 'mugenvip2', 'Bri'),
+    ]);
     const s = h.sheet('Daily Follows');
-    log(h, [follow('2026-12-20T18:00:00.000Z')]);
-    s.data[2][1] = serial('2026-12-20');
-    s.data[3][1] = '=FOLLOWS_ON(N(B3), ActivityLog!A:K)';
-    s.data[5][1] = '=TRACKING_START(ActivityLog!A:K)';
-    s.data[9] = ['=FOLLOWS_BY_ACCOUNT(N(B3), ActivityLog!A:K)'];
-    h.triggers.list.length = 0;
-    h.triggers.denied = true;
-    h.props.set('SCHEMA_VERSION', '5');
-    h.props.delete('SCHEMA_UPGRADE_TRIED_AT');
-    assert.equal(h.g.ensureSchema_(), true);
-    assert.equal(hasFormula(s), false);
-    assert.equal(s.data[2][1], serial('2026-12-20'));
-    assert.equal(s.data[3][1], 1);
-    assert.equal(h.g.ensureDailyTrigger_(), false);
-    h.triggers.denied = false;
-    assert.equal(h.g.ensureDailyTrigger_(), true);
-    assert.equal(h.triggers.list.length, 1);
+    h.g.scheduledRefreshDailyFollows();
+    assert.deepEqual(s.validations['4,2'].list, ['All operators', 'Alex', 'Bri', 'Cy']);
+    assert.equal(s.validations['4,2'].allowInvalid, false);
+    assert.equal(s.data[4][1], 5);
+    assert.equal(s.data[5][1], '14 min');
+    assert.deepEqual(s.data.slice(11, 14).map((r) => r.slice(4, 7)), [['Operator', 'Follows', 'Time following'], ['Bri', 3, '10 min'], ['Alex', 2, '4 min']]);
+    const pick = (name) => { s.data[3][1] = name; h.g.onEdit({ source: h.spreadsheet, range: s.getRange('B4') }); };
+    pick('Alex');
+    assert.equal(s.data[4][1], 2);
+    assert.equal(s.data[5][1], '4 min');
+    assert.deepEqual(s.data[12].slice(4, 7), ['Alex', 2, '4 min']);
+    assert.equal(s.data[13][4], '');
+    pick('Cy');
+    assert.equal(s.data[4][1], 0);
+    assert.equal(s.data[5][1], 'None');
+    pick('Nobody');
+    assert.equal(s.data[4][1], 'Pick an operator from the list.');
+    pick('');
+    assert.equal(s.data[3][1], 'All operators');
+    assert.equal(s.data[4][1], 5);
+  });
+
+  test('durations read naturally', () => {
+    const h = setup();
+    assert.deepEqual([20e3, 60e3, 59 * 60e3, 60 * 60e3, 125 * 60e3].map((ms) => h.g.formatDuration_(ms)), ['under 1 min', '1 min', '59 min', '1h 0m', '2h 5m']);
   });
 
   test('counts confirmed follows on the chosen Central-time day, like the extension', () => {
