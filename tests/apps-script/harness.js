@@ -38,6 +38,8 @@ class FakeRange {
     this.sheet.writes++;
     return this;
   }
+  getA1Notation() { return String.fromCharCode(64 + this.col) + this.row; }
+  getSheet() { return this.sheet; }
   setNumberFormat(f) { this.sheet.formats[`${this.row},${this.col}`] = f; return this; }
   setFontWeight() { return this; }
   setFontSize() { return this; }
@@ -77,6 +79,7 @@ class FakeSheet {
     if (row < 1 || col < 1 || nr < 1 || nc < 1) throw new Error('bad range');
     return new FakeRange(this, row, col, nr, nc);
   }
+  getName() { return this.name; }
   setFrozenRows() {}
   setColumnWidth() {}
   hideColumns(col) { this.hidden.add(col); }
@@ -95,6 +98,7 @@ class FakeSpreadsheet {
 export function createHarness({ start = '2026-12-16T15:00:00.000Z' } = {}) {
   const spreadsheet = new FakeSpreadsheet();
   const props = new Map();
+  const triggers = { list: [], denied: false };
   const clock = { now: Date.parse(start) };
   const lockState = { held: false, acquired: 0, released: 0, failNext: false };
 
@@ -113,6 +117,13 @@ export function createHarness({ start = '2026-12-16T15:00:00.000Z' } = {}) {
         };
         return b;
       },
+    },
+    ScriptApp: {
+      getProjectTriggers: () => {
+        if (triggers.denied) throw new Error('no permission');
+        return triggers.list.map((t) => ({ getHandlerFunction: () => t.handler }));
+      },
+      newTrigger: (handler) => ({ timeBased: () => ({ everyMinutes: (minutes) => ({ create: () => { triggers.list.push({ handler, minutes }); } }) }) }),
     },
     PropertiesService: {
       getScriptProperties: () => ({
@@ -153,7 +164,7 @@ export function createHarness({ start = '2026-12-16T15:00:00.000Z' } = {}) {
 
   const g = context;
   const api = {
-    g, spreadsheet, props, clock, lockState,
+    g, spreadsheet, props, clock, lockState, triggers,
     advanceMinutes(m) { clock.now += m * 60000; },
     sheet(name) { return spreadsheet.getSheetByName(name); },
     /** Rows of a tab as objects keyed by header. */

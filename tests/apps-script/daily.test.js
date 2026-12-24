@@ -29,43 +29,77 @@ function logValues(h) {
 }
 const serial = (ymd) => { const [y, m, d] = ymd.split('-').map(Number); return (Date.UTC(y, m - 1, d) - Date.UTC(1899, 11, 30)) / 86400000; };
 
+const on = (h, day, v) => { const r = h.g.dailyFollows_(day, v); return r.message || r.total; };
+
 describe('Daily Follows tab', () => {
-  test('set up / the automatic upgrade adds the tab with a day picker limited to tracked days', () => {
+  const follow = (at, account = 'mugenvip1', operator = 'Alex') => [account, operator, 'FOLLOW', 'COMPLETED', at];
+  const hasFormula = (s) => s.data.some((r) => (r || []).some((v) => typeof v === 'string' && v.startsWith('=')));
+
+  test('set up adds the tab with plain numbers, a limited day picker and one 10-minute timer', () => {
     const h = setup();
     const s = h.sheet('Daily Follows');
-    assert.ok(s, 'tab created');
     assert.equal(s.data[2][1], serial('2026-12-23'), 'starts on today (Central)');
-    assert.equal(s.data[3][1], '=FOLLOWS_ON(N(B3), ActivityLog!A:K)');
-    assert.equal(s.data[5][1], '=TRACKING_START(ActivityLog!A:K)');
-    assert.equal(s.data[9][0], '=FOLLOWS_BY_ACCOUNT(N(B3), ActivityLog!A:K)');
+    assert.equal(hasFormula(s), false, 'no formulas, so nothing reloads on every follow');
     const rule = s.validations['3,2'];
     assert.match(rule.formula, /B3<=TODAY\(\)/);
-    assert.match(rule.formula, /IFERROR\(B3>=B6, TRUE\)/, 'still valid while Tracking started is loading');
-    assert.equal(rule.allowInvalid, false, 'a future or too-early day is rejected');
+    assert.match(rule.formula, /B3>=B6/);
+    assert.equal(rule.allowInvalid, false);
+    h.g.setupSheets_();
+    assert.deepEqual(h.triggers.list, [{ handler: 'scheduledRefreshDailyFollows', minutes: 10 }], 'never a second timer');
   });
 
-  test('running set up again keeps the chosen day and rewrites the formulas (fixes #NAME?)', () => {
+  test('a new follow changes nothing until the timer runs', () => {
     const h = setup();
     const s = h.sheet('Daily Follows');
-    s.data[2][1] = serial('2026-12-20');
-    s.data[3][1] = '#NAME?'; // what Sheets showed
-    s.data[11] = ['my own note'];
-    delete s.validations['3,2'];
-    h.g.setupSheets_();
-    assert.equal(s.data[2][1], serial('2026-12-20'), 'day kept');
-    assert.equal(s.data[3][1], '=FOLLOWS_ON(N(B3), ActivityLog!A:K)', 'formula written again');
-    assert.equal(s.data[11][0], 'my own note', 'other cells untouched');
-    assert.ok(s.validations['3,2'], 'day rule applied again');
+    log(h, [follow('2026-12-23T18:00:00.000Z')]);
+    const writes = s.writes;
+    assert.equal(s.data[3][1], 'Nothing logged yet.');
+    assert.equal(s.writes, writes);
+    h.g.scheduledRefreshDailyFollows();
+    assert.equal(s.data[3][1], 1);
+    assert.equal(s.data[5][1], serial('2026-12-23'));
+    assert.deepEqual(s.data[10].slice(0, 3), ['@mugenvip1', 'Alex', 1]);
   });
 
-  test('a sheet already upgraded to the first Daily Follows version gets its formulas rewritten automatically', () => {
+  test('changing the day refreshes at once and clears leftover rows; other edits do nothing', () => {
     const h = setup();
-    h.sheet('Daily Follows').data[5][1] = '#NAME?';
-    h.props.set('SCHEMA_VERSION', '4');
+    const s = h.sheet('Daily Follows');
+    log(h, [follow('2026-12-22T18:00:00.000Z'), follow('2026-12-23T18:00:00.000Z'), follow('2026-12-23T18:01:00.000Z', 'mugenvip2', 'Bri')]);
+    h.g.scheduledRefreshDailyFollows();
+    assert.equal(s.data[11][0], '@mugenvip2');
+    s.data[13] = ['my own note'];
+    s.data[2][1] = serial('2026-12-22');
+    const writes = s.writes;
+    h.g.onEdit({ source: h.spreadsheet, range: s.getRange('A1') });
+    h.g.onEdit({ source: h.spreadsheet, range: h.sheet('Targets').getRange('B3') });
+    assert.equal(s.writes, writes);
+    h.g.onEdit({ source: h.spreadsheet, range: s.getRange('B3') });
+    assert.equal(s.data[3][1], 1);
+    assert.deepEqual(s.data[10].slice(0, 3), ['@mugenvip1', 'Alex', 1]);
+    assert.equal(s.data[11][0], '', 'leftover row cleared');
+    assert.equal(s.data[13][0], 'my own note');
+  });
+
+  test('the formula version upgrades to numbers, keeps the day, and survives a refused timer', () => {
+    const h = setup();
+    const s = h.sheet('Daily Follows');
+    log(h, [follow('2026-12-20T18:00:00.000Z')]);
+    s.data[2][1] = serial('2026-12-20');
+    s.data[3][1] = '=FOLLOWS_ON(N(B3), ActivityLog!A:K)';
+    s.data[5][1] = '=TRACKING_START(ActivityLog!A:K)';
+    s.data[9] = ['=FOLLOWS_BY_ACCOUNT(N(B3), ActivityLog!A:K)'];
+    h.triggers.list.length = 0;
+    h.triggers.denied = true;
+    h.props.set('SCHEMA_VERSION', '5');
     h.props.delete('SCHEMA_UPGRADE_TRIED_AT');
     assert.equal(h.g.ensureSchema_(), true);
-    assert.equal(h.sheet('Daily Follows').data[5][1], '=TRACKING_START(ActivityLog!A:K)');
-    assert.equal(h.props.get('SCHEMA_VERSION'), '5');
+    assert.equal(hasFormula(s), false);
+    assert.equal(s.data[2][1], serial('2026-12-20'));
+    assert.equal(s.data[3][1], 1);
+    assert.equal(h.g.ensureDailyTrigger_(), false);
+    h.triggers.denied = false;
+    assert.equal(h.g.ensureDailyTrigger_(), true);
+    assert.equal(h.triggers.list.length, 1);
   });
 
   test('counts confirmed follows on the chosen Central-time day, like the extension', () => {
@@ -81,13 +115,12 @@ describe('Daily Follows tab', () => {
       ['mugenvip1', 'Alex', 'FOLLOW', 'COMPLETED', new Date('2026-12-23T01:00:00.000Z')], // a real date cell: Dec 22 7pm Central
     ]);
     const v = logValues(h);
-    assert.equal(h.g.FOLLOWS_ON(serial('2026-12-21'), v), 2);
-    assert.equal(h.g.FOLLOWS_ON(serial('2026-12-22'), v), 4);
-    assert.equal(h.g.FOLLOWS_ON(serial('2026-12-23'), v), 0);
-    assert.deepEqual(JSON.parse(JSON.stringify(h.g.FOLLOWS_BY_ACCOUNT(serial('2026-12-22'), v))), [
-      ['Account', 'Operator', 'Follows'],
-      ['@mugenvip1', 'Alex', 2],
-      ['@mugenvip2', 'Bri', 2],
+    assert.equal(on(h, serial('2026-12-21'), v), 2);
+    assert.equal(on(h, serial('2026-12-22'), v), 4);
+    assert.equal(on(h, serial('2026-12-23'), v), 0);
+    assert.deepEqual(JSON.parse(JSON.stringify(h.g.dailyFollows_(serial('2026-12-22'), v).perAccount)), [
+      { account: '@mugenvip1', operator: 'Alex', follows: 2 },
+      { account: '@mugenvip2', operator: 'Bri', follows: 2 },
     ]);
   });
 
@@ -95,22 +128,20 @@ describe('Daily Follows tab', () => {
     const h = setup();
     log(h, [['mugenvip1', 'Alex', 'FOLLOW', 'COMPLETED', '2026-12-16T15:00:00.000Z']]);
     const v = logValues(h);
-    assert.equal(h.g.TRACKING_START(v), serial('2026-12-16'));
-    assert.equal(h.g.FOLLOWS_ON(serial('2026-12-24'), v), 'That day hasn\u2019t happened yet.');
-    assert.equal(h.g.FOLLOWS_ON(serial('2026-12-15'), v), 'Tracking started on Dec 16, 2026. Pick that day or later.');
-    assert.equal(h.g.FOLLOWS_ON(serial('2026-12-16'), v), 1);
-    assert.equal(h.g.FOLLOWS_ON('', v), 'Pick a day.');
+    assert.equal(h.g.trackingStartDay_(h.g.readLog_(v)), '2026-12-16');
+    assert.equal(on(h, serial('2026-12-24'), v), 'That day hasn\u2019t happened yet.');
+    assert.equal(on(h, serial('2026-12-15'), v), 'Tracking started on Dec 16, 2026. Pick that day or later.');
+    assert.equal(on(h, serial('2026-12-16'), v), 1);
+    assert.equal(on(h, '', v), 'Pick a day.');
   });
 
   test('an empty log says so', () => {
     const h = setup();
     const v = logValues(h);
-    assert.equal(h.g.TRACKING_START(v), 'Nothing logged yet.');
-    assert.equal(h.g.FOLLOWS_ON(serial('2026-12-23'), v), 'Nothing logged yet.');
-    assert.deepEqual(JSON.parse(JSON.stringify(h.g.FOLLOWS_BY_ACCOUNT(serial('2026-12-23'), v))), [['Nothing logged yet.', '', '']]);
+    assert.equal(on(h, serial('2026-12-23'), v), 'Nothing logged yet.');
   });
 
-  test('follows logged through the extension show up in the count right away', () => {
+  test('follows logged through the extension are counted', () => {
     const h = setup();
     const alex = h.g.addOperator_('Alex');
     const c = h.client(alex);
@@ -121,7 +152,7 @@ describe('Daily Follows tab', () => {
       const t = c('claimNext', { account_id: acc.account_id }).data.target;
       c('updateStatus', { target_id: t.target_id, account_id: acc.account_id, status: 'FOLLOWED', activity_id: `a1b2c3d4-0000-4000-8000-00000000000${i}` });
     }
-    assert.equal(h.g.FOLLOWS_ON(serial('2026-12-23'), logValues(h)), 2);
+    assert.equal(on(h, serial('2026-12-23'), logValues(h)), 2);
   });
 
   test('1 year of follows (20,000 rows) still counts quickly', () => {
@@ -131,7 +162,7 @@ describe('Daily Follows tab', () => {
     log(h, rows);
     const v = logValues(h);
     const t0 = Date.now();
-    const n = h.g.FOLLOWS_ON(serial('2026-06-01'), v);
+    const n = on(h, serial('2026-06-01'), v);
     assert.ok(typeof n === 'number' && n > 0);
     assert.ok(Date.now() - t0 < 2000, `took ${Date.now() - t0} ms`);
   });

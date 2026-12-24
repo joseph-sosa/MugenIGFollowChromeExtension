@@ -152,11 +152,12 @@ Every **ACTIVE** Instagram account of every **ACTIVE** operator gets its own lis
 The **Daily Follows** tab appears by itself after a deploy (or run **Mugen IG Follow → Set up sheets**).
 
 - **Day** (B3): double-click it and pick a day from the calendar. It only accepts days from when tracking started up to today; anything else is rejected.
-- **People followed**: the total for that day, across every operator and account. It updates live as follows come in.
+- **People followed**: the total for that day, across every operator and account. It updates every 10 minutes, and right away when you change the day.
+- **Last updated**: when the numbers were last counted.
 - **Tracking started**: the first day anything was logged.
 - **By account**: the same day's follows per Instagram account, busiest first.
 
-It counts the same way the extension counts "follows today": follows confirmed in the extension or logged by hand, but not tries that didn't go through, grouped into days by Central time (the script's time zone). The numbers come from the custom functions `FOLLOWS_ON`, `FOLLOWS_BY_ACCOUNT` and `TRACKING_START`, which you can also use in your own cells, for example `=FOLLOWS_ON(N(D2), ActivityLog!A:K)`.
+It counts the same way the extension counts "follows today": follows confirmed in the extension or logged by hand, but not tries that didn't go through, grouped into days by Central time (the script's time zone). The script writes plain numbers, so nothing recalculates while people are following. The 10-minute timer is started by **Mugen IG Follow → Set up sheets**, which confirms that it's running.
 
 ## 3. Add operators
 

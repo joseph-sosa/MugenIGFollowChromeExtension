@@ -17,8 +17,9 @@ const API_VERSION = '1';
  *   3 — finished targets show the account that did them (backfilled from ActivityLog)
  *   4 — "Daily Follows" tab: pick a day, see how many people were followed
  *   5 — rewrite the Daily Follows formulas (fixes #NAME?) and a sturdier day rule
+ *   6 — Daily Follows holds plain numbers refreshed every 10 minutes, not formulas
  */
-const SCHEMA_VERSION = 5;
+const SCHEMA_VERSION = 6;
 
 const SHEETS = {
   OPERATORS: 'Operators',

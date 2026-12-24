@@ -2,9 +2,10 @@
  * DailyFollows.js — the "Daily Follows" tab: pick a day, see how many people
  * were followed that day.
  *
- * The numbers come from custom functions (FOLLOWS_ON, FOLLOWS_BY_ACCOUNT,
- * TRACKING_START) that take ActivityLog as an argument, so Sheets recalculates
- * them by itself whenever a follow is logged — the tab is always live.
+ * The script writes plain numbers into the tab (no formulas), so nothing
+ * recalculates or shows "Loading…" while people are following. They refresh:
+ *   - every 10 minutes (time trigger, installed by Set up sheets)
+ *   - right away when someone changes the day (onEdit)
  * They count exactly like the extension's "follows today":
  *   - ActivityLog rows with activity_type FOLLOW that aren't ATTEMPTED
  *   - grouped into days by the script's time zone (appsscript.json, Central)
@@ -14,48 +15,11 @@
 const DAILY_TAB = 'Daily Follows';
 const DAILY_DAY_CELL = 'B3';
 const DAILY_START_CELL = 'B6';
-// Set up sheets keeps ActivityLog's own columns first, in a fixed order (A..K).
-const DAILY_LOG_RANGE = 'ActivityLog!A:K';
+const DAILY_TABLE_ROW = 10;
+const DAILY_REFRESH_MINUTES = 10;
+const DAILY_TRIGGER_HANDLER = 'scheduledRefreshDailyFollows';
+const DAILY_NOTE = 'Double-click the day to pick another one from the calendar. Updates every 10 minutes, and right away when you change the day. Counts follows confirmed in the extension (tries that didn\u2019t go through aren\u2019t counted), by Central time like the extension.';
 const MONTHS_ = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-
-// ------------------------------------------------------- custom functions
-
-/**
- * How many people were followed on a day.
- * @param {number} day The day (a date cell; N(B3) gives its serial number).
- * @param {Array} log The ActivityLog columns, header row included.
- * @return The number of follows, or a message if the day can't be counted.
- * @customfunction
- */
-function FOLLOWS_ON(day, log) {
-  const r = dailyFollows_(day, log);
-  return r.message || r.total;
-}
-
-/**
- * Follows on a day per Instagram account: Account, Operator, Follows.
- * @param {number} day The day (a date cell).
- * @param {Array} log The ActivityLog columns, header row included.
- * @return A small table, busiest account first.
- * @customfunction
- */
-function FOLLOWS_BY_ACCOUNT(day, log) {
-  const r = dailyFollows_(day, log);
-  if (r.message) return [[r.message, '', '']];
-  if (!r.total) return [['No follows on this day.', '', '']];
-  return [['Account', 'Operator', 'Follows']].concat(r.perAccount.map((a) => [a.account, a.operator, a.follows]));
-}
-
-/**
- * The first day anything was logged in ActivityLog, as a date.
- * @param {Array} log The ActivityLog columns, header row included.
- * @return The day tracking started, or a message if nothing is logged yet.
- * @customfunction
- */
-function TRACKING_START(log) {
-  const start = trackingStartDay_(readLog_(log));
-  return start ? ymdToSerial_(start) : 'Nothing logged yet.';
-}
 
 // ---------------------------------------------------------------- counting
 
@@ -162,69 +126,110 @@ function prettyYmd_(ymd) {
 
 // ------------------------------------------------------------- tab setup
 
-/** The tab's formulas, by cell. Rewritten on every setup so they always resolve. */
-function dailyFormulas_() {
-  return {
-    B4: `=FOLLOWS_ON(N(${DAILY_DAY_CELL}), ${DAILY_LOG_RANGE})`,
-    B6: `=TRACKING_START(${DAILY_LOG_RANGE})`,
-    A10: `=FOLLOWS_BY_ACCOUNT(N(${DAILY_DAY_CELL}), ${DAILY_LOG_RANGE})`,
-  };
+/** Recounts the chosen day and writes the numbers into the tab. */
+function refreshDailyFollows_(ss) {
+  const sheet = ss.getSheetByName(DAILY_TAB);
+  const logSheet = ss.getSheetByName(SHEETS.ACTIVITY);
+  if (!sheet || !logSheet) return false;
+  const log = logSheet.getRange(1, 1, Math.max(logSheet.getLastRow(), 1), Math.max(logSheet.getLastColumn(), 1)).getValues();
+  const r = dailyFollows_(sheet.getRange(DAILY_DAY_CELL).getValues()[0][0], log);
+  const start = trackingStartDay_(readLog_(log));
+  sheet.getRange('B4').setValues([[r.message || r.total]]);
+  sheet.getRange('B5').setValues([[Utilities.formatDate(now_(), scriptTimeZone_(), 'MMM d, h:mm a') + ' Central']]);
+  sheet.getRange(DAILY_START_CELL).setValues([[start ? ymdToSerial_(start) : 'Nothing logged yet.']]);
+
+  let table = [['', '', '']];
+  if (!r.message) {
+    table = r.total
+      ? [['Account', 'Operator', 'Follows']].concat(r.perAccount.map((a) => [a.account, a.operator, a.follows]))
+      : [['No follows on this day.', '', '']];
+  }
+  // Blank out rows left over from a longer list, and nothing below them.
+  const props = PropertiesService.getScriptProperties();
+  const before = parseInt(props.getProperty('DAILY_TABLE_ROWS'), 10) || 0;
+  const used = table.length;
+  while (table.length < before) table.push(['', '', '']);
+  sheet.getRange(DAILY_TABLE_ROW, 1, table.length, 3).setValues(table);
+  if (used !== before) props.setProperty('DAILY_TABLE_ROWS', String(used));
+  return true;
+}
+
+/** Time-driven trigger entry point (every 10 minutes). */
+function scheduledRefreshDailyFollows() {
+  try {
+    refreshDailyFollows_(getSpreadsheet_());
+  } catch (err) {
+    console.error('Daily Follows refresh failed: ' + (err && err.message));
+  }
+}
+
+/** Runs on every hand edit in the sheet; only acts when the day changes. */
+function onEdit(e) {
+  if (!e || !e.range || e.range.getA1Notation() !== DAILY_DAY_CELL) return;
+  if (e.range.getSheet().getName() !== DAILY_TAB) return;
+  refreshDailyFollows_(e.source);
+}
+
+/**
+ * Starts the 10-minute timer if it isn't running. Returns false when Google
+ * doesn't allow it here (opening the sheet runs without that permission);
+ * the "Set up sheets" menu item always can.
+ */
+function ensureDailyTrigger_() {
+  try {
+    const running = ScriptApp.getProjectTriggers().some((t) => t.getHandlerFunction() === DAILY_TRIGGER_HANDLER);
+    if (!running) ScriptApp.newTrigger(DAILY_TRIGGER_HANDLER).timeBased().everyMinutes(DAILY_REFRESH_MINUTES).create();
+    return true;
+  } catch (err) {
+    console.error('Could not start the Daily Follows timer: ' + (err && err.message));
+    return false;
+  }
 }
 
 /**
  * Only days from when tracking started up to today. IFERROR keeps the day
- * valid while "Tracking started" is still loading (or shows an error).
+ * valid if "Tracking started" ever shows an error.
  */
 function dailyDayRule_() {
   const d = DAILY_DAY_CELL;
   return SpreadsheetApp.newDataValidation()
-    .requireFormulaSatisfied(`=AND(ISNUMBER(${d}), ${d}<=TODAY(), IFERROR(${d}>=${DAILY_START_CELL}, TRUE))`)
+    .requireFormulaSatisfied(`=AND(ISNUMBER(${d}), ${d}<=TODAY(), IFERROR(OR(NOT(ISNUMBER(${DAILY_START_CELL})), ${d}>=${DAILY_START_CELL}), TRUE))`)
     .setAllowInvalid(false)
     .setHelpText('Pick a day from when tracking started up to today. Double-click for a calendar.')
     .build();
 }
 
 /**
- * Creates the "Daily Follows" tab if it's missing. If it's there, rewrites
- * just its formulas and the day rule (Sheets shows #NAME? for formulas that
- * were written before it had loaded the script's functions; writing them
- * again fixes that). The chosen day and anything else on the tab stay put.
- * Returns 'created', 'refreshed' or ''.
+ * Creates the "Daily Follows" tab if it's missing, then refreshes its numbers.
+ * The chosen day and anything else people added stay put.
+ * Returns 'created' or 'refreshed'.
  */
 function setupDailyFollowsTab_(ss) {
-  const existing = ss.getSheetByName(DAILY_TAB);
-  if (existing) {
-    const f = dailyFormulas_();
-    Object.keys(f).forEach((cell) => existing.getRange(cell).setValues([[f[cell]]]));
-    existing.getRange(DAILY_DAY_CELL).setDataValidation(dailyDayRule_());
-    return 'refreshed';
+  let sheet = ss.getSheetByName(DAILY_TAB);
+  const created = !sheet;
+  if (created) {
+    sheet = ss.insertSheet(DAILY_TAB);
+    const todayYmd = Utilities.formatDate(now_(), scriptTimeZone_(), 'yyyy-MM-dd');
+    sheet.getRange(1, 1, 9, 1).setValues([
+      ['Follows per day'], [''], ['Day'], ['People followed'], [''], ['Tracking started'], [''], [''], ['By account'],
+    ]);
+    sheet.getRange(DAILY_DAY_CELL).setValues([[ymdToSerial_(todayYmd)]]);
+    sheet.getRange(1, 1).setFontWeight('bold').setFontSize(14);
+    sheet.getRange(3, 1, 4, 1).setFontWeight('bold');
+    sheet.getRange(9, 1).setFontWeight('bold');
+    sheet.getRange(DAILY_DAY_CELL).setNumberFormat('ddd, mmm d, yyyy').setFontSize(12);
+    sheet.getRange('B4').setFontWeight('bold').setFontSize(18).setHorizontalAlignment('left');
+    sheet.getRange('A8').setFontSize(9).setFontColor('#666666');
+    sheet.setColumnWidth(1, 220);
+    sheet.setColumnWidth(2, 200);
   }
-  const sheet = ss.insertSheet(DAILY_TAB);
-  const todayYmd = Utilities.formatDate(now_(), scriptTimeZone_(), 'yyyy-MM-dd');
-  const f = dailyFormulas_();
-  sheet.getRange(1, 1, 9, 2).setValues([
-    ['Follows per day', ''],
-    ['', ''],
-    ['Day', ymdToSerial_(todayYmd)],
-    ['People followed', f.B4],
-    ['', ''],
-    ['Tracking started', f.B6],
-    ['', ''],
-    ['Double-click the day to pick another one from the calendar. Counts follows confirmed in the extension (tries that didn\u2019t go through aren\u2019t counted), by Central time like the extension.', ''],
-    ['By account', ''],
-  ]);
-  sheet.getRange(10, 1).setValues([[f.A10]]);
-
-  sheet.getRange(1, 1).setFontWeight('bold').setFontSize(14);
-  sheet.getRange(3, 1, 4, 1).setFontWeight('bold');
-  sheet.getRange(9, 1).setFontWeight('bold');
-  sheet.getRange(DAILY_DAY_CELL).setNumberFormat('ddd, mmm d, yyyy').setFontSize(12);
-  sheet.getRange('B4').setFontWeight('bold').setFontSize(18).setHorizontalAlignment('left');
+  sheet.getRange('A5').setValues([['Last updated']]).setFontWeight('bold');
+  sheet.getRange('B5').setNumberFormat('@').setHorizontalAlignment('left');
+  sheet.getRange('A8').setValues([[DAILY_NOTE]]);
   sheet.getRange(DAILY_START_CELL).setNumberFormat('mmm d, yyyy').setHorizontalAlignment('left');
-  sheet.getRange('A8').setFontSize(9).setFontColor('#666666');
-  sheet.setColumnWidth(1, 220);
-  sheet.setColumnWidth(2, 200);
   // A cell holding a date opens Sheets' calendar on double-click.
   sheet.getRange(DAILY_DAY_CELL).setDataValidation(dailyDayRule_());
-  return 'created';
+  refreshDailyFollows_(ss);
+  ensureDailyTrigger_();
+  return created ? 'created' : 'refreshed';
 }

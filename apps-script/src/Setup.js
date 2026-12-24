@@ -36,7 +36,7 @@ function onOpen() {
  *   3. puts columns in the standard order (your own extra columns go last)
  *   4. hides the *_id link columns and fills every readable name column
  *   5. splits pending targets across active accounts
- *   6. adds the "Daily Follows" tab if it's missing (or refreshes its formulas)
+ *   6. adds the "Daily Follows" tab if it's missing (or refreshes its numbers)
  */
 function setupSheets_() {
   const ss = getSpreadsheet_();
@@ -159,6 +159,9 @@ function formatSheet_(sheet, name) {
 
 function menuSetupSheets() {
   const report = setupSheets_();
+  report.push(ensureDailyTrigger_()
+    ? `"${DAILY_TAB}" updates every ${DAILY_REFRESH_MINUTES} minutes.`
+    : `The ${DAILY_REFRESH_MINUTES}-minute timer for "${DAILY_TAB}" could not be started. It still updates when you change the day.`);
   SpreadsheetApp.getUi().alert('Setup complete', report.join('\n'), SpreadsheetApp.getUi().ButtonSet.OK);
 }
 
