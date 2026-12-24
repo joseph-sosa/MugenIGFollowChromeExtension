@@ -4,7 +4,8 @@ import { timeAgo, minutesUntil } from '../lib/dates.js';
 const $ = (id) => document.getElementById(id);
 let view = null;
 let activeTab = 'today';
-let busy = false;
+let busy = false; // an instant action (follow, skip, start...) is being handled: a few ms
+let waitingOn = null; // the slower request in progress, if any (see SLOW_ACTIONS)
 let problemOpen = false;
 let historyAccount = '';
 let manualOpen = false;
@@ -17,14 +18,19 @@ function isEditing() {
 
 // --------------------------------------------------------------- plumbing
 
+/**
+ * These wait for Google (seconds). They lock only each other, never the
+ * follow buttons, so an operator can keep working while one runs.
+ */
+const SLOW_ACTIONS = ['syncNow', 'addAccount', 'setAccountStatus'];
+
 async function act(type, data) {
-  if (busy) return null;
-  busy = true;
-  document.body.style.cursor = 'progress';
+  const slow = SLOW_ACTIONS.includes(type);
+  if (slow ? waitingOn : busy) return null;
+  if (slow) waitingOn = type; else busy = true;
   render();
   const res = await send(type, data);
-  busy = false;
-  document.body.style.cursor = '';
+  if (slow) waitingOn = null; else busy = false;
   if (res.view) view = res.view;
   if (!res.ok) showError(res.error && res.error.message, res.error && res.error.trace, res.error && res.error.code);
   render();
@@ -38,6 +44,11 @@ function showError(text, trace, code) {
   errorText = text || 'Something went wrong.';
   errorTrace = Array.isArray(trace) && trace.length ? trace : null;
   slowUpdatePending = code === 'UPDATE_SLOW';
+}
+
+/** Don't start or switch to an account while it may be getting paused or removed. */
+function accountsLocked() {
+  return busy || waitingOn === 'setAccountStatus';
 }
 
 /** A slow update's "taking longer" banner is replaced by its final result. */
@@ -89,7 +100,7 @@ function renderHeader() {
     class: 'account-select',
     'aria-label': 'Instagram account you are using',
     title: locked ? 'Finish or give back the current profile to switch accounts' : 'Switch Instagram account',
-    disabled: busy || locked,
+    disabled: accountsLocked() || locked,
     onchange: (e) => act('selectAccount', { accountId: e.target.value }),
   });
   view.accounts.forEach((a) => sel.append(h('option', { value: a.account_id, selected: a.account_id === (view.selectedAccount && view.selectedAccount.account_id) },
@@ -180,7 +191,7 @@ function mainCard() {
     return h('div', { class: 'hero-card' },
       h('h2', { class: 'title' }, s.state === 'PAUSED' ? 'Paused' : 'Ready when you are'),
       h('p', { class: 'muted' }, 'You\u2019ll get one profile at a time. Follow it on Instagram, then tell us how it went.'),
-      h('button', { class: 'primary block', disabled: busy, onclick: startFlow }, s.state === 'PAUSED' ? 'Resume' : 'Start'));
+      h('button', { class: 'primary block', disabled: accountsLocked(), onclick: startFlow }, s.state === 'PAUSED' ? 'Resume' : 'Start'));
   }
 
   const eyebrow = (left) => h('div', { class: 'eyebrow' }, h('span', {}, left),
@@ -195,7 +206,7 @@ function mainCard() {
       h('p', { class: 'muted' }, reached
         ? `That\u2019s ${view.dailyGoal} follows on @${acc.username} today. You can keep going or pause.`
         : empty ? 'No profiles are waiting for this account right now. Check again later.' : 'Load the next profile when you\u2019re ready.'),
-      h('button', { class: reached || empty ? 'block' : 'primary block', disabled: busy, onclick: () => act('claimNext') }, 'Get next target'));
+      h('button', { class: reached || empty ? 'block' : 'primary block', disabled: accountsLocked(), onclick: () => act('claimNext') }, 'Get next target'));
   }
 
   const mins = minutesUntil(t.claim_expires_at, view.now);
@@ -290,7 +301,7 @@ function renderAccounts() {
     if (r && r.ok) input.value = '';
   };
   input.addEventListener('keydown', (e) => { if (e.key === 'Enter') add(); });
-  el.append(h('div', { class: 'add-row' }, h('div', { class: 'grow' }, input), h('button', { class: 'primary', disabled: busy, onclick: add }, 'Add')));
+  el.append(h('div', { class: 'add-row' }, h('div', { class: 'grow' }, input), h('button', { class: 'primary', disabled: !!waitingOn, onclick: add }, waitingOn === 'addAccount' ? 'Adding\u2026' : 'Add')));
   if (!view.accounts.length) {
     el.append(h('div', { class: 'empty' }, 'No accounts yet. You log in to Instagram yourself \u2014 the extension never asks for passwords.'));
     return;
@@ -298,7 +309,7 @@ function renderAccounts() {
   el.append(h('div', { class: 'section-title' }, h('span', {}, 'Tap an account to work from it')));
   el.append(h('ul', { class: 'account-list' }, view.accounts.map((a) => {
     const selected = view.selectedAccount && view.selectedAccount.account_id === a.account_id;
-    const canSelect = !selected && !busy && !view.currentTarget;
+    const canSelect = !selected && !accountsLocked() && !view.currentTarget;
     const pct = Math.min(100, (a.today.follows / view.dailyGoal) * 100);
     const left = a.today.targetsLeft;
     const stop = (fn) => (e) => { e.stopPropagation(); fn(); };
@@ -319,10 +330,10 @@ function renderAccounts() {
       h('div', { class: 'row2' },
         h('span', {}, `${a.today.follows} of ${view.dailyGoal} follows today${left !== null && left !== undefined ? ` \u00b7 ${plural(left, 'profile', 'profiles')} waiting` : ''}`),
         h('span', { class: 'acts' },
-          h('button', { class: 'text', disabled: busy, onclick: stop(() => act('setAccountStatus', { accountId: a.account_id, status: a.status === 'ACTIVE' ? 'PAUSED' : 'ACTIVE' })) }, a.status === 'ACTIVE' ? 'Pause' : 'Resume'),
+          h('button', { class: 'text', disabled: !!waitingOn, onclick: stop(() => act('setAccountStatus', { accountId: a.account_id, status: a.status === 'ACTIVE' ? 'PAUSED' : 'ACTIVE' })) }, a.status === 'ACTIVE' ? 'Pause' : 'Resume'),
           h('button', {
             class: 'text',
-            disabled: busy,
+            disabled: !!waitingOn,
             onclick: stop(() => { if (confirm(`Remove @${a.username} from your list? Its history stays in the sheet.`)) act('setAccountStatus', { accountId: a.account_id, status: 'REMOVED' }); }),
           }, 'Remove'))));
   })));
@@ -393,14 +404,14 @@ function renderSync() {
   else if (s.pending) state = h('div', { class: 'state' }, h('span', { class: 'dot pending' }), `${plural(s.pending, 'record', 'records')} waiting to save`);
   else state = h('div', { class: 'state' }, h('span', { class: 'dot' }), justUpdated ? 'Everything is up to date' : `Up to date \u00b7 ${timeAgo(s.lastSyncAt, view.now)}`);
   el.append(h('div', { class: 'grow' }, state, s.failed ? h('div', { class: 'state bad' }, `${s.failed} couldn\u2019t save`) : null),
-    h('button', { class: 'small', disabled: busy, onclick: updateNow }, updating ? 'Updating\u2026' : 'Update now'));
+    h('button', { class: 'small', disabled: !!waitingOn, onclick: updateNow }, updating ? 'Updating\u2026' : 'Update now'));
 }
 
 let updating = false;
 let justUpdated = false;
 let justUpdatedTimer = null;
 async function updateNow() {
-  if (busy) return;
+  if (waitingOn) return;
   updating = true;
   justUpdated = false;
   errorText = null;
