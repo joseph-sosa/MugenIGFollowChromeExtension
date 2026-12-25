@@ -41,7 +41,8 @@ MugenIGFollowChromeExtension/
 ├── apps-script/               Google Apps Script API (bound to the sheet)
 │   ├── .clasp.json.example    Copy to .clasp.json (git-ignored) for npm run deploy
 │   └── src/                   appsscript.json + Config, Validation, Sheets, Auth, Api,
-│                              Code, Setup, Assign, Import + ImportDialog.html, DailyFollows
+│                              Code, Setup, Assign, Import + ImportDialog.html, DailyFollows,
+│                              SortTargets
 ├── config/
 │   └── operator-config.example.json   Template for an operator's settings file
 ├── docs/
@@ -158,7 +159,12 @@ The **Daily Follows** tab appears by itself after a deploy (or run **Mugen IG Fo
 - **Last updated**: when the numbers were last counted.
 - **Tracking started**: the first day anything was logged.
 - **By account**: the same day's follows per Instagram account, busiest first.
-- **By operator**: each person's follows and time for that day.
+- **By operator**: each person's first start time, last end time, time following and follows for that day. The time leaves out breaks, so it can be shorter than the gap between start and end.
+- **Each time they were following**: one row per stretch, with when it started and ended. A new row begins after a break of more than 5 minutes.
+
+### Sort targets by most recent
+
+**Mugen IG Follow → Sort targets: most recent first** moves everyone already followed, skipped or marked as a problem to the top of **Targets**, newest first. People still waiting stay below in the order they had, so it doesn't change who the extension shows next. Run it again whenever you want the latest results at the top.
 
 It counts the same way the extension counts "follows today": follows confirmed in the extension or logged by hand, but not tries that didn't go through, grouped into days by Central time (the script's time zone). The script writes plain numbers, so nothing recalculates while people are following. The 10-minute timer is started by **Mugen IG Follow → Set up sheets**, which confirms that it's running.
 

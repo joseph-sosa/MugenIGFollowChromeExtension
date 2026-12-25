@@ -160,13 +160,22 @@ describe('Daily Follows tab', () => {
     assert.equal(s.validations['4,2'].allowInvalid, false);
     assert.equal(s.data[4][1], 5);
     assert.equal(s.data[5][1], '14 min');
-    assert.deepEqual(s.data.slice(11, 14).map((r) => r.slice(4, 7)), [['Operator', 'Follows', 'Time following'], ['Bri', 3, '10 min'], ['Alex', 2, '4 min']]);
+    assert.deepEqual(s.data.slice(11, 19).map((r) => r.slice(4, 9)), [
+      ['Operator', 'Started', 'Ended', 'Time following', 'Follows'],
+      ['Bri', '9:00 AM', '9:10 AM', '10 min', 3],
+      ['Alex', '9:00 AM', '9:04 AM', '4 min', 2],
+      ['', '', '', '', ''],
+      ['Each time they were following', '', '', '', ''],
+      ['Operator', 'Started', 'Ended', 'Time following', 'Follows'],
+      ['Alex', '9:00 AM', '9:04 AM', '4 min', 2],
+      ['Bri', '9:00 AM', '9:10 AM', '10 min', 3],
+    ]);
     const pick = (name) => { s.data[3][1] = name; h.g.onEdit({ source: h.spreadsheet, range: s.getRange('B4') }); };
     pick('Alex');
     assert.equal(s.data[4][1], 2);
     assert.equal(s.data[5][1], '4 min');
-    assert.deepEqual(s.data[12].slice(4, 7), ['Alex', 2, '4 min']);
-    assert.equal(s.data[13][4], '');
+    assert.deepEqual(s.data[12].slice(4, 9), ['Alex', '9:00 AM', '9:04 AM', '4 min', 2]);
+    assert.equal(s.data[18][4], '', 'leftover rows cleared');
     pick('Cy');
     assert.equal(s.data[4][1], 0);
     assert.equal(s.data[5][1], 'None');
@@ -175,6 +184,29 @@ describe('Daily Follows tab', () => {
     pick('');
     assert.equal(s.data[3][1], 'All operators');
     assert.equal(s.data[4][1], 5);
+  });
+
+  test('start and end times: one row per stretch, and the day runs from first start to last end', () => {
+    const h = setup();
+    log(h, [
+      follow(at('15:00:00')), follow(at('15:04:00')), // 9:00-9:04
+      follow(at('17:30:00')), ['mugenvip1', 'Alex', 'SKIP', 'COMPLETED', at('17:33:00')], // 11:30-11:33, a skip ends it
+      follow(at('19:00:00')), // on its own
+    ]);
+    const r = JSON.parse(JSON.stringify(h.g.dailyFollows_(serial('2026-12-23'), logValues(h))));
+    const show = (x) => [h.g.clockTime_(x.start), h.g.clockTime_(x.end), x.follows];
+    assert.deepEqual(r.stretches.map(show), [['9:00 AM', '9:04 AM', 2], ['11:30 AM', '11:33 AM', 1], ['1:00 PM', '1:00 PM', 1]]);
+    assert.deepEqual(r.perOperator.map(show), [['9:00 AM', '1:00 PM', 4]]);
+    assert.equal(r.ms / 60000, 7, 'breaks are not counted');
+  });
+
+  test('a stretch across midnight ends on one day exactly where it starts on the next', () => {
+    const h = setup();
+    log(h, [follow(at('05:55:00')), follow(at('05:58:00')), follow(at('06:01:00')), follow(at('06:05:00'))]);
+    const [a] = h.g.dailyFollows_(serial('2026-12-22'), logValues(h)).stretches;
+    const [b] = h.g.dailyFollows_(serial('2026-12-23'), logValues(h)).stretches;
+    assert.deepEqual([h.g.clockTime_(a.start), h.g.clockTime_(a.end), a.follows], ['11:55 PM', '12:01 AM', 2]);
+    assert.deepEqual([h.g.clockTime_(b.start), h.g.clockTime_(b.end), b.follows], ['12:01 AM', '12:05 AM', 2]);
   });
 
   test('durations read naturally', () => {

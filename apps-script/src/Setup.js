@@ -15,6 +15,7 @@ function onOpen() {
     .addItem('Check targets', 'menuCheckTargets')
     .addItem('Import usernames from CSV…', 'menuImportCsv')
     .addItem('Split targets evenly across accounts', 'menuRebalanceTargets')
+    .addItem('Sort targets: most recent first', 'menuSortTargets')
     .addItem('Refresh names', 'menuRefreshNames')
     .addSeparator()
     .addItem('Add operator…', 'menuAddOperator')

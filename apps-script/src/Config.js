@@ -19,8 +19,9 @@ const API_VERSION = '1';
  *   5 — rewrite the Daily Follows formulas (fixes #NAME?) and a sturdier day rule
  *   6 — Daily Follows holds plain numbers refreshed every 10 minutes, not formulas
  *   7 — Daily Follows: operator dropdown and time spent following
+ *   8 — Daily Follows: start and end times
  */
-const SCHEMA_VERSION = 7;
+const SCHEMA_VERSION = 8;
 
 const SHEETS = {
   OPERATORS: 'Operators',

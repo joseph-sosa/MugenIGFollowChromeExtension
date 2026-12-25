@@ -205,7 +205,12 @@ class Table {
   }
 }
 
-/** Runs fn while holding the script-wide lock, so writes never interleave. */
+/**
+ * Runs fn while holding the script-wide lock, so writes never interleave.
+ * Apps Script buffers sheet writes, so they're flushed before the lock opens:
+ * otherwise a buffered write could land after someone else has already read
+ * the old rows, or after a sort has moved them.
+ */
 function withLock_(fn) {
   const lock = LockService.getScriptLock();
   const t0 = Date.now();
@@ -217,6 +222,10 @@ function withLock_(fn) {
   try {
     return fn();
   } finally {
-    lock.releaseLock();
+    try {
+      SpreadsheetApp.flush();
+    } finally {
+      lock.releaseLock();
+    }
   }
 }

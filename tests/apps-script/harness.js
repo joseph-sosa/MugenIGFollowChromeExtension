@@ -38,6 +38,19 @@ class FakeRange {
     this.sheet.writes++;
     return this;
   }
+  clearContent() { return this.setValues(Array.from({ length: this.nr }, () => new Array(this.nc).fill(''))); }
+  /** Sorts whole rows; a tab with a filter hiding rows leaves them alone. */
+  sort(col) {
+    if (this.sheet.filtered) return this;
+    const from = this.row - 1;
+    const rows = this.sheet.data.slice(from, from + this.nr).sort((a, b) => a[col - 1] - b[col - 1]);
+    this.sheet.data.splice(from, this.nr, ...rows);
+    return this;
+  }
+  setFontWeights(m) {
+    if (m.length !== this.nr || m.some((r) => r.length !== this.nc)) throw new Error('setFontWeights size mismatch');
+    return this;
+  }
   getA1Notation() { return String.fromCharCode(64 + this.col) + this.row; }
   getSheet() { return this.sheet; }
   setNumberFormat(f) { this.sheet.formats[`${this.row},${this.col}`] = f; return this; }
@@ -70,6 +83,7 @@ class FakeSheet {
       return Math.max(m, last);
     }, 0);
   }
+  getMaxColumns() { return 26; }
   getMaxRows() { return Math.max(1000, this.data.length); }
   getRange(row, col, nr = 1, nc = 1) {
     if (typeof row === 'string') { // A1 notation, single cell
@@ -116,6 +130,7 @@ export function createHarness({ start = '2026-12-16T15:00:00.000Z' } = {}) {
     SpreadsheetApp: {
       getActiveSpreadsheet: () => spreadsheet,
       openById: () => spreadsheet,
+      flush: () => { lockState.flushedWhileHeld = lockState.held; },
       newDataValidation: () => {
         const rule = {};
         const b = {
@@ -159,7 +174,9 @@ export function createHarness({ start = '2026-12-16T15:00:00.000Z' } = {}) {
       DigestAlgorithm: { SHA_256: 'sha256' },
       Charset: { UTF_8: 'utf8' },
       computeDigest: (alg, str) => Array.from(crypto.createHash(alg).update(str, 'utf8').digest()).map((b) => (b > 127 ? b - 256 : b)),
-      formatDate: (d, tz) => new Intl.DateTimeFormat('en-CA', { timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit' }).format(d),
+      formatDate: (d, tz, f) => (f === 'h:mm a'
+        ? new Intl.DateTimeFormat('en-US', { timeZone: tz, hour: 'numeric', minute: '2-digit' }).format(d).replace(/\u202f/g, ' ')
+        : new Intl.DateTimeFormat('en-CA', { timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit' }).format(d)),
     },
     Session: { getScriptTimeZone: () => 'America/Chicago' },
     ContentService: {

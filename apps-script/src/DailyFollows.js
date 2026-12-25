@@ -10,7 +10,7 @@
  *   - ActivityLog rows with activity_type FOLLOW that aren't ATTEMPTED
  *   - grouped into days by the script's time zone (appsscript.json, Central)
  * Time following is worked out from the ActivityLog click times, so it needs
- * no timer in the extension and covers past days too (see followingTime_).
+ * no timer in the extension and covers past days too (see followingStretches_).
  * created_at may be text (ISO) or a real date; both are handled.
  */
 
@@ -22,11 +22,12 @@ const DAILY_TABLE_ROW = 12;
 const DAILY_ALL = 'All operators';
 /** A longer pause than this between two clicks ends a stretch of following. */
 const FOLLOWING_IDLE_MS = 5 * 60 * 1000;
+const DAILY_STRETCHES_LABEL = 'Each time they were following';
 const DAILY_REFRESH_MINUTES = 10;
 const DAILY_TRIGGER_HANDLER = 'scheduledRefreshDailyFollows';
 const DAILY_NOTES = [
   'Double-click the day for a calendar, or pick one person under Operator. Updates every 10 minutes, and right away when you change either. Days are Central time.',
-  'Time following starts at a follow and stops at the last click before a break of more than 5 minutes. All operators adds everyone\u2019s time together.',
+  'A start time is a follow; the end time is the last click before a break of more than 5 minutes, and the breaks aren\u2019t counted. All operators adds everyone\u2019s time together.',
 ];
 const MONTHS_ = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
@@ -34,7 +35,7 @@ const MONTHS_ = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 
 
 /**
  * Counts one day, for everyone or one operator (by name).
- * Returns { total, ms, perAccount, perOperator, message }.
+ * Returns { total, ms, perAccount, perOperator, stretches, message }.
  */
 function dailyFollows_(day, log, operator) {
   const rows = readLog_(log);
@@ -68,37 +69,59 @@ function dailyFollows_(day, log, operator) {
   });
   const perAccount = Object.keys(accounts).map((k) => accounts[k])
     .sort((a, b) => b.follows - a.follows || String(a.account).localeCompare(String(b.account)));
-  const perOperator = Object.keys(byOperator)
-    .map((name) => ({
+  const perOperator = [];
+  const stretches = [];
+  Object.keys(byOperator).forEach((name) => {
+    const list = followingStretches_(byOperator[name]);
+    if (!list.length) return;
+    list.forEach((x) => stretches.push(Object.assign({ operator: name }, x)));
+    perOperator.push({
       operator: name,
-      follows: byOperator[name].filter((r) => r.follow && r.onDay).length,
-      ms: followingTime_(byOperator[name]),
-    }))
-    .filter((o) => o.follows || o.ms)
-    .sort((a, b) => b.follows - a.follows || a.operator.localeCompare(b.operator));
-  return { total, ms: perOperator.reduce((n, o) => n + o.ms, 0), perAccount, perOperator, message: '' };
+      start: list[0].start,
+      end: list[list.length - 1].end,
+      follows: list.reduce((n, x) => n + x.follows, 0),
+      ms: list.reduce((n, x) => n + (x.end - x.start), 0),
+    });
+  });
+  perOperator.sort((a, b) => b.follows - a.follows || a.operator.localeCompare(b.operator));
+  stretches.sort((a, b) => a.start - b.start || a.operator.localeCompare(b.operator));
+  return { total, ms: perOperator.reduce((n, o) => n + o.ms, 0), perAccount, perOperator, stretches, message: '' };
 }
 
 /**
- * How long one operator was actively following on the chosen day, in ms.
- * The clock starts at a follow and keeps running while the next click (a
+ * One operator's stretches of following on the chosen day, oldest first:
+ * [{ start, end, follows }], times in ms.
+ * A stretch starts at a follow and keeps going while the next click (a
  * follow, skip or problem, on any of their accounts) comes within 5 minutes.
- * After a longer break it stops at the last click, so the break itself is
- * never counted, and starts again at the next follow. Past midnight, each
- * gap belongs to the day it began on.
+ * After a longer break it ends at the last click, so the break itself is
+ * never counted, and a new one starts at the next follow. Past midnight, each
+ * gap belongs to the day it began on, so no time is lost or counted twice.
  */
-function followingTime_(rows) {
+function followingStretches_(rows) {
+  const out = [];
   let last = null; // last click of the stretch being timed
-  let ms = 0;
+  let cur = null; // the part of that stretch on the chosen day
   rows.slice().sort((a, b) => a.t - b.t).forEach((r) => {
     if (last && r.t - last.t <= FOLLOWING_IDLE_MS) {
-      if (last.onDay) ms += r.t - last.t;
-      last = r;
+      if (last.onDay) cur.end = r.t;
     } else {
-      last = r.follow ? r : null;
+      cur = null;
+      if (!r.follow) { last = null; return; }
     }
+    last = r;
+    if (!r.onDay) return;
+    if (!cur) {
+      cur = { start: r.t, end: r.t, follows: 0 };
+      out.push(cur);
+    }
+    if (r.follow) cur.follows++;
   });
-  return ms;
+  return out.filter((x) => x.follows || x.end > x.start);
+}
+
+/** "7:05 PM", Central. */
+function clockTime_(ms) {
+  return Utilities.formatDate(new Date(ms), scriptTimeZone_(), 'h:mm a');
 }
 
 /** 7500000 -> "2h 5m". */
@@ -217,20 +240,29 @@ function refreshDailyFollows_(ss) {
       ? [['Account', 'Operator', 'Follows']].concat(r.perAccount.map((a) => [a.account, a.operator, a.follows]))
       : [['No follows on this day.', '', '']];
     if (r.perOperator.length) {
-      right = [['Operator', 'Follows', 'Time following']]
-        .concat(r.perOperator.map((o) => [o.operator, o.follows, formatDuration_(o.ms)]));
+      const head = ['Operator', 'Started', 'Ended', 'Time following', 'Follows'];
+      const line = (x, ms) => [x.operator, clockTime_(x.start), clockTime_(x.end), formatDuration_(ms), x.follows];
+      right = [head]
+        .concat(r.perOperator.map((o) => line(o, o.ms)))
+        .concat([['', '', '', '', ''], [DAILY_STRETCHES_LABEL, '', '', '', ''], head])
+        .concat(r.stretches.map((x) => line(x, x.end - x.start)));
     }
   }
   // Blank out rows left over from a longer list, and nothing below them.
   const props = PropertiesService.getScriptProperties();
-  const before = parseInt(props.getProperty('DAILY_TABLE_ROWS'), 10) || 0;
-  const used = Math.max(left.length, right.length, 1);
-  const height = Math.max(used, before);
-  [[left, 1], [right, 5]].forEach(([table, col]) => {
-    while (table.length < height) table.push(['', '', '']);
-    sheet.getRange(DAILY_TABLE_ROW, col, height, 3).setValues(table);
+  const rowsBefore = (key) => parseInt(props.getProperty(key), 10) || 0;
+  const leftBefore = rowsBefore('DAILY_TABLE_ROWS');
+  [[left, 1, 3, 'DAILY_TABLE_ROWS', leftBefore], [right, 5, 5, 'DAILY_RIGHT_ROWS', rowsBefore('DAILY_RIGHT_ROWS') || leftBefore]].forEach(([table, col, width, key, before]) => {
+    const used = table.length;
+    while (table.length < before) table.push(new Array(width).fill(''));
+    if (!table.length) return;
+    const range = sheet.getRange(DAILY_TABLE_ROW, col, table.length, width);
+    // Text format keeps "7:05 PM" and "42 min" exactly as written.
+    if (col === 5) sheet.getRange(DAILY_TABLE_ROW, col, table.length, 4).setNumberFormat('@');
+    range.setValues(table);
+    if (col === 5) range.setFontWeights(table.map((v) => new Array(width).fill(v[0] === DAILY_STRETCHES_LABEL ? 'bold' : 'normal')));
+    if (used !== before) props.setProperty(key, String(used));
   });
-  if (used !== before) props.setProperty('DAILY_TABLE_ROWS', String(used));
   return true;
 }
 
@@ -331,8 +363,8 @@ function setupDailyFollowsTab_(ss) {
     sheet.setColumnWidth(1, 220);
     sheet.setColumnWidth(2, 200);
   }
-  sheet.setColumnWidth(5, 160);
-  sheet.setColumnWidth(7, 120);
+  sheet.setColumnWidth(5, 200);
+  sheet.setColumnWidth(8, 120);
   // A cell holding a date opens Sheets' calendar on double-click.
   sheet.getRange(DAILY_DAY_CELL).setDataValidation(dailyDayRule_());
   refreshDailyFollows_(ss);
